@@ -1,6 +1,6 @@
 # Dependency compatibility targets
 
-The original table below records historical pre-implementation candidates checked on 2026-11-12. Installed PR2 decisions are recorded at the end of this file and in [the current compatibility record](compatibility.md); the candidate table is not an installed-dependency inventory.
+The table records pre-implementation candidates checked on 2026-11-12. Use the package manifests for declared pins and the [workspace lockfile](../pnpm-lock.yaml) for resolved versions, and the [compatibility record](compatibility.md) for current runtime evidence and known limits.
 
 Public npm metadata was checked on 2026-11-12. These are implementation candidates, not installed dependencies or tested interoperability. Recheck peer dependencies and security advisories when adding each package. The foundation-only stage used Node's standard library; the API workspace now installs the runtime packages selected below.
 
@@ -31,8 +31,12 @@ A disposable npm audit on 2026-11-12 of Credo core/node/askar/openid4vc/drizzle-
 
 The audit offered no fix within that candidate graph. Runtime reachability has not been established. PR2 must resolve the dependency selection and verify affected paths before treating the stack as accepted; peer compatibility and a successful install alone are insufficient. Do not force an incompatible override to make the audit quiet.
 
-## Compatibility implementation selection
+## Implementation decisions
 
-The API now installs exact NestJS 12.4.2 / Express 5.3.0 / Credo 0.7.5 / OWF Askar 0.6.1, with native Askar PostgreSQL storage. Drizzle and drizzle-kit are absent. `@openid4vc/oauth2` is pinned to **0.6.0**, matching Credo's `^0.6.0` dependency: newer 0.9.x error classes are distinct at runtime and break Credo's `instanceof` protocol-error handling. TypeScript 6.0.3 builds the slice. Installed UI/contract tooling is Swagger 12.1.1, React 19.3.1, Vite 8.3.8 and plugin-react 6.3.0; Hey API openapi-ts 0.99.0 generates the bundled Fetch SDK. The one qualified child-only parser→js-yaml 4.3.2 security override is documented in [dependency patch provenance](dependency-patches.md), not a blanket override. PR7 adds exact @modelcontextprotocol/server/client/core 2.4.0 with Zod 4.6.7; only server/Zod are direct MCP runtime dependencies, client is test-only and core is SDK-aligned transitively. The API uses dev-only jose 6.2.18 to construct encrypted JARM negative-test responses. The [6.2.18 release](https://github.com/panva/jose/releases/tag/v6.2.18), checked on 2026-12-01, includes JWE error-handling fixes. Version 6.2.19 was still within the workspace’s 24-hour minimum release age at selection. Native build scripts are explicitly allowed only for Askar, koffi and cbor-extract. See [compatibility limits](compatibility.md) for residual installed advisories.
+The initial API selected native Askar PostgreSQL storage in place of Drizzle and drizzle-kit. The OpenID4VC adapter and API share `@openid4vc/oauth2` **0.6.0**. The newer 0.9.x error classes have a distinct runtime identity, which breaks Credo's `instanceof` protocol-error handling.
+
+The SDK generator uses a parser-specific `js-yaml` override. See [dependency patch provenance](dependency-patches.md) for its scope, validation and retirement criteria. The MCP server and Zod are direct runtime dependencies. The MCP client is test-only and MCP core is transitive.
+
+The API uses dev-only jose 6.2.18 to construct encrypted JARM negative-test responses. The [6.2.18 release](https://github.com/panva/jose/releases/tag/v6.2.18), checked on 2026-12-01, includes JWE error-handling fixes. Version 6.2.19 was still within the workspace’s 24-hour minimum release age at selection. Native build scripts are explicitly allowed only for Askar, koffi and cbor-extract. See [compatibility limits](compatibility.md) for residual installed advisories.
 
 On 2026-11-28, the [Credo 0.7.5 release](https://github.com/openwallet-foundation/credo-ts/releases/tag/v0.7.5) and npm package metadata were checked. OpenID4VC 0.7.5 requires Core 0.7.5 exactly, so the API updates Core, Node, Askar and OpenID4VC together. OAuth2 remains pinned to 0.6.0 and both OWF Askar packages remain pinned to 0.6.1.
