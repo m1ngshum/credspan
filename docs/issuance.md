@@ -16,6 +16,15 @@ The response has `id`, the short-lived `offer` URI, a stable server-generated `c
 
 ## Atomic consumption and failures
 
+Use the advertised `nonce_endpoint` with `POST` to obtain `c_nonce` for the JWT proof. The nonce response uses `Cache-Control: no-store`. Credo 0.7.5 also returns legacy nonce fields in the token response. [OpenID4VCI 1.0 §7](https://openid.net/specs/openid-4-verifiable-credential-issuance-1_0.html#section-7)
+
+The credential proof uses `typ: openid4vci-proof+jwt`, `alg: ES256` and an embedded public P-256 JWK. The issuer accepts `iat` up to 60 seconds old and up to 5 seconds ahead of the server clock. The protected header supports only `typ`, `alg` and `jwk`. Credo verifies the signature, audience and signed nonce after the issuer claims the attempt.
+
+An invalid proof or missing nonce returns `invalid_proof`. A rejected nonce value returns `invalid_nonce`. Both consume the credential attempt. Create a fresh offer after either response. [OpenID4VCI 1.0 §8.3.1](https://openid.net/specs/openid-4-verifiable-credential-issuance-1_0.html#section-8.3.1)
+
+Send token requests as `application/x-www-form-urlencoded`. The token endpoint reports malformed input as `invalid_request`, other grant types as `unsupported_grant_type` and an invalid preauthorized grant as `invalid_grant`. The deployment recovery test uses this encoding both when redeeming a grant and when checking that the retired issuer rejects it. [Deployment recovery test](../ops/deployment.test.mjs)
+
+
 The protocol accepts only final preauthorized issuance for `membership`, with one JWT proof. Authorization-code/refresh grants, PIN, client assertions/attestations, DPoP, batching, deferred response options and profile changes are unsupported. The guards use the same Express matchers as Credo, so case and trailing-slash aliases cannot bypass validation. Existing-but-inactive issuer records cannot redeem the active issuer's grant.
 
 Two independent immutable native Askar inserts protect redemption:
