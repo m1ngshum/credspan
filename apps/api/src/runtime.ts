@@ -53,11 +53,12 @@ export function installPreauthorizedMetadata(service: OpenId4VcIssuerService) {
   const getMetadata = service.getIssuerMetadata.bind(service);
   service.getIssuerMetadata = async (...args) => {
     const metadata = await getMetadata(...args);
+    delete (metadata.credentialIssuer as Partial<typeof metadata.credentialIssuer>).deferred_credential_endpoint;
     for (const server of metadata.authorizationServers) {
       if (server.issuer !== metadata.credentialIssuer.credential_issuer) continue;
       server.grant_types_supported = [PREAUTHORIZED];
       // OID4VCI final §12.2 permits omission for this preauthorized-only profile.
-      for (const key of ['authorization_endpoint', 'authorization_challenge_endpoint', 'response_types_supported', 'pushed_authorization_request_endpoint', 'require_pushed_authorization_requests', 'code_challenge_methods_supported', 'authorization_response_iss_parameter_supported']) delete (server as Record<string, unknown>)[key];
+      for (const key of ['authorization_endpoint', 'authorization_challenge_endpoint', 'challenge_endpoint', 'response_types_supported', 'pushed_authorization_request_endpoint', 'require_pushed_authorization_requests', 'code_challenge_methods_supported', 'authorization_response_iss_parameter_supported']) delete (server as Record<string, unknown>)[key];
     }
     return metadata;
   };
@@ -82,17 +83,6 @@ export async function createRuntime(app: Express, config: Config, maintenance?: 
     if (request.params.issuerId !== activeIssuerId) { response.status(404).json({ error: 'unknown_issuer' }); return; }
     next();
   });
-  // Use the same Express route matcher as Credo, including case/trailing-slash aliases.
-  app.post('/issuer/:issuerId/token', (request, response, next) => {
-    const body = request.body;
-    if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).some(key => !['grant_type', 'pre-authorized_code', 'client_id'].includes(key)) || body.grant_type !== PREAUTHORIZED || typeof body['pre-authorized_code'] !== 'string' || !body['pre-authorized_code'] || body['pre-authorized_code'].length > 256 || (body.client_id !== undefined && (typeof body.client_id !== 'string' || !body.client_id || body.client_id.length > 2048)) || ['authorization', 'dpop', 'oauth-client-attestation', 'oauth-client-attestation-pop'].some(header => request.headers[header] !== undefined)) { response.status(400).json({ error: 'invalid_grant' }); return; }
-    next();
-  });
-  app.post('/issuer/:issuerId/credential', (request, response, next) => {
-    const body = request.body;
-    if (!body || typeof body !== 'object' || Object.keys(body).some(key => !['credential_configuration_id', 'proofs'].includes(key)) || body.credential_configuration_id !== 'membership' || !body.proofs || Object.keys(body.proofs).length !== 1 || !Array.isArray(body.proofs.jwt) || body.proofs.jwt.length !== 1 || typeof body.proofs.jwt[0] !== 'string') { response.status(400).json({ error: 'invalid_credential_request' }); return; }
-    next();
-  });
   const agent = new Agent({ config: { allowInsecureHttpUrls: new URL(config.publicUrl).protocol === 'http:', autoUpdateStorageOnStartup: false, logger: new ConsoleLogger(LogLevel.Off) }, dependencies: { ...agentDependencies, fetch: async (input, _init) => {
       if (!policy || String(input) !== policy.uri) throw Error('Only the configured local status URI is permitted');
       const token = await localStatusToken(policy);
@@ -114,6 +104,36 @@ export async function createRuntime(app: Express, config: Config, maintenance?: 
         return { type: 'credentials', format: 'dc+sd-jwt', credentials: [{ payload: { vct: VCT, jti: membership.credentialId, name: membership.name, memberId: membership.memberId, exp: membership.expiresAt, status }, holder: holderBinding.keys[0], issuer: { method: 'did', didUrl: issuerKid }, disclosureFrame: { _sd: ['name', 'memberId'] } }] };
       } }, verifier: { baseUrl: `${config.publicUrl}/verifier` } }),
     } });
+  const issuerConfig = agent.modules.openid4vc.config.issuer!;
+  const issuerRoute = (path: string) => `${new URL(issuerConfig.baseUrl).pathname}/:issuerId${path}`;
+  // Match Credo's configured paths with the same Express case and trailing-slash rules.
+  app.all([
+    issuerConfig.authorizationEndpoint, issuerConfig.pushedAuthorizationRequestEndpoint,
+    issuerConfig.authorizationChallengeEndpointPath, issuerConfig.clientAttestationChallengeEndpointPath,
+    issuerConfig.deferredCredentialEndpointPath, issuerConfig.redirectEndpoint,
+  ].map(issuerRoute), (_request, response) => {
+    response.status(404).json({ error: 'unsupported_issuer_endpoint' });
+  });
+  app.post(issuerRoute(issuerConfig.accessTokenEndpointPath), (request, response, next) => {
+    response.setHeader('Cache-Control', 'no-store');
+    const body = request.body;
+    if (!request.is('application/x-www-form-urlencoded') || !body || typeof body !== 'object' || Array.isArray(body) ||
+        Object.keys(body).some(key => !['grant_type', 'pre-authorized_code', 'client_id'].includes(key)) ||
+        typeof body.grant_type !== 'string' || !body.grant_type ||
+        (body.client_id !== undefined && (typeof body.client_id !== 'string' || !body.client_id || body.client_id.length > 2048)) ||
+        ['authorization', 'dpop', 'oauth-client-attestation', 'oauth-client-attestation-pop'].some(header => request.headers[header] !== undefined)) {
+      response.status(400).json({ error: 'invalid_request' }); return;
+    }
+    if (body.grant_type !== PREAUTHORIZED) { response.status(400).json({ error: 'unsupported_grant_type' }); return; }
+    const code = body['pre-authorized_code'];
+    if (typeof code !== 'string' || !code || code.length > 256) { response.status(400).json({ error: 'invalid_request' }); return; }
+    next();
+  });
+  app.post(issuerRoute(issuerConfig.credentialEndpointPath), (request, response, next) => {
+    const body = request.body;
+    if (!body || typeof body !== 'object' || Object.keys(body).some(key => !['credential_configuration_id', 'proofs'].includes(key)) || body.credential_configuration_id !== 'membership' || !body.proofs || Object.keys(body.proofs).length !== 1 || !Array.isArray(body.proofs.jwt) || body.proofs.jwt.length !== 1 || typeof body.proofs.jwt[0] !== 'string') { response.status(400).json({ error: 'invalid_credential_request' }); return; }
+    next();
+  });
   try {
   if (maintenance?.operation === 'provision') await agent.modules.askar.provisionStore();
   else await agent.modules.askar.openStore();

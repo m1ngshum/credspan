@@ -102,7 +102,10 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
       const issuerPath = new URL(offer.credential_issuer).pathname;
       const metadata = await (await fetch(`${origin}/.well-known/oauth-authorization-server${issuerPath}`)).json();
       assert.deepEqual(metadata.grant_types_supported, ['urn:ietf:params:oauth:grant-type:pre-authorized_code']);
-      for (const name of ['response_types_supported', 'authorization_endpoint', 'authorization_challenge_endpoint', 'pushed_authorization_request_endpoint', 'require_pushed_authorization_requests', 'code_challenge_methods_supported', 'authorization_response_iss_parameter_supported']) assert.equal(name in metadata, false);
+      for (const name of ['response_types_supported', 'authorization_endpoint', 'authorization_challenge_endpoint', 'challenge_endpoint', 'pushed_authorization_request_endpoint', 'require_pushed_authorization_requests', 'code_challenge_methods_supported', 'authorization_response_iss_parameter_supported']) assert.equal(name in metadata, false);
+      const issuerMetadata = await (await fetch(`${origin}/.well-known/openid-credential-issuer${issuerPath}`)).json();
+      assert.equal('deferred_credential_endpoint' in issuerMetadata, false);
+      assert.equal((await fetch(metadata.jwks_uri.replace(configEnv.PUBLIC_URL, origin))).status, 200);
       const received = await walletPost(`/wallet/${walletId}/credentials/receive`, { offerUrl: first.offer, keyId });
       assert.equal(received.credentialIds.length, 1);
       credentialIds = received.credentialIds;
@@ -205,7 +208,12 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
       const { publicKey, privateKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
       const jwk = publicKey.export({ format: 'jwk' });
       const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
-      const proof = (issuer: string, nonce: string) => { const header = encode({ alg: 'ES256', typ: 'openid4vci-proof+jwt', jwk }); const payload = encode({ aud: issuer, nonce, iat: Math.floor(Date.now() / 1000) }); const input = `${header}.${payload}`; return `${input}.${sign('sha256', Buffer.from(input), { key: privateKey, dsaEncoding: 'ieee-p1363' }).toString('base64url')}`; };
+      const proof = (issuer: string, nonce: string, claims: Record<string, unknown> = {}, headers: Record<string, unknown> = {}) => {
+        const header = encode({ alg: 'ES256', typ: 'openid4vci-proof+jwt', jwk, ...headers });
+        const payload = encode({ aud: issuer, nonce, iat: Math.floor(Date.now() / 1000), ...claims });
+        const input = `${header}.${payload}`;
+        return `${input}.${sign('sha256', Buffer.from(input), { key: privateKey, dsaEncoding: 'ieee-p1363' }).toString('base64url')}`;
+      };
       const credential = async (issuer: string, accessToken: string, body: unknown, port = apiPort) => fetch(`${issuer}/credential`.replace(configEnv.PUBLIC_URL, `http://127.0.0.1:${port}`), { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${accessToken}` }, body: JSON.stringify(body) });
       const issued = await issue();
       const issuerService = application!.runtime.agent.dependencyManager.resolve(OpenId4VcIssuerService);
@@ -221,10 +229,44 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
       const offer = (await application!.runtime.agent.openid4vc.issuer.getIssuanceSessionById(issued.id)).credentialOfferPayload;
       const grant = offer.grants?.['urn:ietf:params:oauth:grant-type:pre-authorized_code']; assert.ok(grant);
       const issuer: string = offer.credential_issuer, code: string = grant['pre-authorized_code'];
-      assert.equal((await token(issuer, 'wrong-code')).status, 400);
-      assert.equal((await token(issuer, code, apiPort, { tx_code: 'unsupported' })).status, 400);
-      assert.equal((await token(issuer, code, apiPort, { client_assertion: 'unsupported' })).status, 400);
-      assert.equal((await token(issuer, code, apiPort, { grant_type: 'refresh_token' })).status, 400);
+      const issuerPath = new URL(issuer).pathname;
+      const metadata = await (await fetch(`${origin}/.well-known/openid-credential-issuer${issuerPath}`)).json();
+      const getNonce = async () => {
+        const response = await fetch(metadata.nonce_endpoint.replace(configEnv.PUBLIC_URL, origin), { method: 'POST' });
+        assert.equal(response.status, 200);
+        assert.equal(response.headers.get('cache-control'), 'no-store');
+        const { c_nonce } = await response.json();
+        assert.equal(typeof c_nonce, 'string');
+        return c_nonce as string;
+      };
+      for (const [method, path] of [
+        ['GET', 'authorize'], ['GET', 'redirect'], ['POST', 'par'], ['POST', 'challenge'],
+        ['POST', 'client-attestation-challenge'], ['POST', 'deferred-credential'],
+      ]) {
+        for (const alias of [path, path.toUpperCase() + '/']) {
+          const response = await fetch(`${origin}${issuerPath}/${alias}`, { method, redirect: 'manual' });
+          assert.equal(response.status, 404);
+          assert.deepEqual(await response.json(), { error: 'unsupported_issuer_endpoint' });
+        }
+      }
+      const wrongCode = await token(issuer, 'wrong-code');
+      assert.equal(wrongCode.status, 400);
+      assert.equal((await wrongCode.json()).error, 'invalid_grant');
+      for (const [name, value] of [['tx_code', 'unsupported'], ['client_assertion', 'unsupported'], ['pre-authorized_code', '']]) {
+        const response = await token(issuer, code, apiPort, { [name]: value });
+        assert.equal(response.status, 400);
+        assert.deepEqual(await response.json(), { error: 'invalid_request' });
+      }
+      const tokenBody = { grant_type: 'urn:ietf:params:oauth:grant-type:pre-authorized_code', 'pre-authorized_code': code };
+      for (const headers of [
+        { 'content-type': 'application/json' },
+        ...['authorization', 'dpop', 'oauth-client-attestation', 'oauth-client-attestation-pop'].map(name => ({ 'content-type': 'application/x-www-form-urlencoded', [name]: 'unsupported' })),
+      ]) {
+        const body = headers['content-type'] === 'application/json' ? JSON.stringify(tokenBody) : new URLSearchParams(tokenBody);
+        const response = await fetch(`${origin}${issuerPath}/token`, { method: 'POST', headers, body });
+        assert.equal(response.status, 400);
+        assert.deepEqual(await response.json(), { error: 'invalid_request' });
+      }
       const activeIssuer = await application!.runtime.agent.openid4vc.issuer.getIssuerByIssuerId(application!.runtime.identity.issuerId);
       const alternate = await application!.runtime.agent.openid4vc.issuer.createIssuer({ credentialConfigurationsSupported: activeIssuer.credentialConfigurationsSupported });
       const alternateOffer = await application!.runtime.agent.openid4vc.issuer.createCredentialOffer({ issuerId: alternate.issuerId, credentialConfigurationIds: ['membership'], version: 'v1', preAuthorizedCodeFlowConfig: {} });
@@ -237,13 +279,17 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
       assert.equal((await application!.runtime.agent.openid4vc.issuer.getIssuanceSessionById(alternateOffer.issuanceSession.id)).state, 'OfferCreated');
       for (const claimedIssuer of [alternate.issuerId, application!.runtime.identity.issuerId]) assert.equal(await application!.runtime.agent.genericRecords.findById(`credspan:token-attempt:${claimedIssuer}:${alternateOffer.issuanceSession.id}`), null, 'Foreign grants must not burn either issuer claim');
 
-      for (const suffix of ['TOKEN', 'token/', 'ToKeN/']) assert.equal((await fetch(`${issuer}/${suffix}`.replace(configEnv.PUBLIC_URL, origin), { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ grant_type: 'refresh_token', 'pre-authorized_code': code }) })).status, 400);
+      for (const suffix of ['token', 'TOKEN', 'token/', 'ToKeN/']) {
+        const response = await fetch(`${origin}${issuerPath}/${suffix}`, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ ...tokenBody, grant_type: 'refresh_token' }) });
+        assert.equal(response.status, 400);
+        assert.deepEqual(await response.json(), { error: 'unsupported_grant_type' });
+      }
       assert.equal((await info(issued.id)).tokenConsumed, false);
       const responses = await Promise.all([token(issuer, code), token(issuer, code, secondPort)]);
       assert.deepEqual(responses.map(response => response.status).sort(), [200, 400]);
       const tokenResponse = await responses.find(response => response.ok)!.json();
       assert.equal((await info(issued.id)).state, 'AccessTokenCreated');
-      const body = { credential_configuration_id: 'membership', proofs: { jwt: [proof(issuer, tokenResponse.c_nonce)] } };
+      const body = { credential_configuration_id: 'membership', proofs: { jwt: [proof(issuer, await getNonce())] } };
       assert.ok([401, 403].includes((await credential(issuer, 'invalid-token', body)).status));
       assert.equal((await credential(issuer, tokenResponse.access_token, { ...body, credentialId: 'forged' })).status, 400);
       assert.equal((await credential(issuer, tokenResponse.access_token, { credential_configuration_id: 'membership', proofs: { jwt: [body.proofs.jwt[0], body.proofs.jwt[0]] } })).status, 400);
@@ -294,9 +340,58 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
       const failedToken = await failedTokenResponse.json();
       const goodProof = proof(issuer, failedToken.c_nonce);
       const pieces = goodProof.split('.'); pieces[2] = (pieces[2][0] === 'A' ? 'B' : 'A') + pieces[2].slice(1);
-      assert.equal((await credential(issuer, failedToken.access_token, { credential_configuration_id: 'membership', proofs: { jwt: [pieces.join('.')] } })).status, 400);
+      const invalidSignature = await credential(issuer, failedToken.access_token, { credential_configuration_id: 'membership', proofs: { jwt: [pieces.join('.')] } });
+      assert.equal(invalidSignature.status, 400);
+      assert.equal((await invalidSignature.json()).error, 'invalid_proof');
       assert.equal((await info(failed.id)).credentialAttempted, true);
       assert.equal((await credential(issuer, failedToken.access_token, { credential_configuration_id: 'membership', proofs: { jwt: [goodProof] } })).status, 400, 'Post-claim proof failure requires a fresh issuance offer');
+      const now = Math.floor(Date.now() / 1000);
+      const rejectedProofs: [string, Record<string, unknown>, Record<string, unknown>, string][] = [
+        ['missing creation time', { iat: undefined }, {}, 'invalid_proof'],
+        ['stale creation time', { iat: now - 120 }, {}, 'invalid_proof'],
+        ['future creation time', { iat: now + 120 }, {}, 'invalid_proof'],
+        ['missing nonce', { nonce: undefined }, {}, 'invalid_proof'],
+        ['invalid nonce', { nonce: 'invalid' }, {}, 'invalid_nonce'],
+        ['wrong audience', { aud: 'https://other-issuer.example' }, {}, 'invalid_proof'],
+        ['unsupported algorithm', {}, { alg: 'ES384' }, 'invalid_proof'],
+        ['wrong proof type', {}, { typ: 'JWT' }, 'invalid_proof'],
+        ['unsupported curve', {}, { jwk: { ...jwk, crv: 'P-384' } }, 'invalid_proof'],
+        ['alternate key source', {}, { kid: 'unexpected-key' }, 'invalid_proof'],
+        ['key attestation header', {}, { key_attestation: 'unsupported' }, 'invalid_proof'],
+        ['critical header', {}, { crit: ['custom'], custom: true }, 'invalid_proof'],
+      ];
+      const redeem = (accessToken: string, jwt: string) => credential(issuer, accessToken, { credential_configuration_id: 'membership', proofs: { jwt: [jwt] } });
+      for (const [label, claims, headers, error] of rejectedProofs) {
+        const session = await issue(), offer = await resolve(session.offer);
+        const response = await token(issuer, offer.grants['urn:ietf:params:oauth:grant-type:pre-authorized_code']['pre-authorized_code']);
+        assert.equal(response.status, 200);
+        const { access_token } = await response.json();
+        const nonce = await getNonce();
+        const rejected = await redeem(access_token, proof(issuer, nonce, claims, headers));
+        assert.equal(rejected.status, 400, label);
+        assert.deepEqual(await rejected.json(), { error, error_description: 'Credential proof rejected; create a fresh offer' }, label);
+        const retry = await redeem(access_token, proof(issuer, nonce));
+        assert.equal(retry.status, 400, label);
+        assert.equal((await retry.json()).error, 'credential_request_denied', label);
+        const state = await info(session.id);
+        assert.equal(state.credentialAttempted, true, label);
+        assert.equal(state.state, 'Error', label);
+      }
+      const backendFailure = await issue(), backendOffer = await resolve(backendFailure.offer);
+      const backendToken = await token(issuer, backendOffer.grants['urn:ietf:params:oauth:grant-type:pre-authorized_code']['pre-authorized_code']);
+      assert.equal(backendToken.status, 200);
+      const { access_token } = await backendToken.json();
+      const backendProof = proof(issuer, await getNonce());
+      const backendService = application.runtime.agent.dependencyManager.resolve(OpenId4VcIssuerService);
+      const originalCreateNonce = backendService.createNonce;
+      backendService.createNonce = async () => { throw Error('Synthetic credential backend failure'); };
+      try {
+        const response = await redeem(access_token, backendProof);
+        assert.equal(response.status, 500);
+        assert.deepEqual(await response.json(), { error: 'server_error' });
+      } finally { backendService.createNonce = originalCreateNonce; }
+      assert.equal((await info(backendFailure.id)).credentialAttempted, true);
+      assert.equal((await redeem(access_token, backendProof)).status, 400);
       const ambiguous = await issue(), ambiguousOffer = await resolve(ambiguous.offer);
       const service = application!.runtime.agent.dependencyManager.resolve(OpenId4VcIssuerService);
       const nonce = service.createNonce;
