@@ -5,6 +5,7 @@ import { mkdtemp, writeFile, readFile, rm, access, chmod, mkdir } from 'node:fs/
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { setTimeout as scheduleTimeout } from 'node:timers';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Client } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
@@ -19,7 +20,7 @@ async function processSnapshot(pid: number) {
   } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { pid, present: false }; throw error; }
 }
 
-test('timeout/cancellation terminates TERM-ignoring descendants and observes bounded eventual disappearance', { timeout: 15000 }, async () => {
+test('timeout/cancellation terminates TERM-ignoring descendants and observes bounded eventual disappearance', { timeout: 15000 }, async t => {
   const directory = await mkdtemp(join(tmpdir(), 'credspan-mcp-process-'));
   try {
     for (const retaining of [true, false]) {
@@ -27,12 +28,21 @@ test('timeout/cancellation terminates TERM-ignoring descendants and observes bou
       const descendant = `const fs=require('fs');process.on('SIGTERM',()=>{});${retaining ? '' : 'process.stdout.destroy();process.stderr.destroy();'}setInterval(()=>fs.writeFileSync(${JSON.stringify(heartbeat)},String(Date.now())),20);fs.writeFileSync(process.argv[1],String(process.pid));`;
       const parent = `require('child_process').spawn(process.execPath,['-e',${JSON.stringify(descendant)},${JSON.stringify(pidFile)}],{stdio:['ignore',process.stdout,process.stderr]});setInterval(()=>{},10000)`;
       const controller = new AbortController(), start = Date.now();
+      // Let the fixture reach its pre-timeout assertions before delivering the deadline.
+      const deadline = retaining ? undefined : t.mock.method(globalThis, 'setTimeout',
+        (callback: () => void, _milliseconds?: number) => scheduleTimeout(callback, 5000));
       const pending = command(process.execPath, ['-e', parent], { signal: controller.signal, timeout: retaining ? 5000 : 300 }).then(() => null, error => error);
+      deadline?.mock.restore();
       await wait(async () => { try { await access(pidFile); await access(heartbeat); return true; } catch { return false; } });
       const pid = Number(await readFile(pidFile, 'utf8')), before = await processSnapshot(pid);
       assert.equal(before.present, true, 'Ready descendant is observable before cancellation');
       if (process.platform === 'linux') { assert.notEqual(before.state, 'Z', 'Ready descendant is executing before cancellation'); assert.equal(before.pgid, before.ppid, 'Descendant remains in the owned direct-child process group'); }
-      if (retaining) controller.abort();
+      if (deadline) {
+        assert.equal(deadline.mock.callCount(), 1);
+        const [expire, milliseconds] = deadline.mock.calls[0].arguments;
+        assert.equal(milliseconds, 300);
+        expire();
+      } else controller.abort();
       const failure = await pending, after = await processSnapshot(pid);
       assert.ok(failure instanceof OperationError); assert.ok(Date.now() - start < 5000);
       assert.equal(failure.code, retaining ? 'cancelled' : 'timeout', JSON.stringify({ retaining, before, after }));
