@@ -20,6 +20,11 @@ export async function createApplication(config: Config) {
   const origins = new Set(config.hosted ? [config.publicUrl] : [config.publicUrl, `${canonical.protocol}//127.0.0.1:${canonical.port || (canonical.protocol === 'https:' ? '443' : '80')}`, `${canonical.protocol}//localhost:${canonical.port || (canonical.protocol === 'https:' ? '443' : '80')}`, `http://127.0.0.1:${config.port}`, `http://localhost:${config.port}`, ...(config.consoleDevOrigin ? [config.consoleDevOrigin] : [])]);
   const hosts = new Set([...origins].map(origin => new URL(origin).host));
   server.use((request, response, next) => {
+    // Match the mounted Credo credential routes and Express aliases before any early rejection.
+    if (/^\/(?:api|verifier|issuer\/[^/]+\/(?:offers|token|nonce|credential))(?:\/|$)/i.test(request.path)) {
+      response.setHeader('Cache-Control', 'no-store');
+      response.setHeader('Referrer-Policy', 'no-referrer');
+    }
     if (config.hosted && request.headers.host === 'healthcheck.railway.app' && request.method === 'GET' && request.originalUrl === '/health/ready' && request.headers.origin === undefined) { next(); return; }
     if (!request.headers.host || !hosts.has(request.headers.host.toLowerCase())) { response.status(421).json({ error: 'invalid_host' }); return; }
     if (request.headers.origin !== undefined && !origins.has(request.headers.origin)) { response.status(403).json({ error: 'invalid_origin' }); return; }
@@ -58,7 +63,6 @@ export async function createApplication(config: Config) {
     const supplied = Buffer.from(authorization.slice(7));
     const expected = Buffer.from(config.apiKey);
     if (supplied.length !== expected.length || !timingSafeEqual(supplied, expected)) { response.status(401).json({ error: 'unauthorized' }); return; }
-    response.setHeader('Cache-Control', 'no-store');
     next();
   });
   // Reject legacy/plaintext submissions before any PEX path; generated requests use encrypted JARM.

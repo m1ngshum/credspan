@@ -5,12 +5,12 @@ import { randomBytes, randomUUID, generateKeyPairSync, createHash, sign } from '
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { promisify } from 'node:util';
 import { once } from 'node:events';
-import { mkdtemp, writeFile, rm, mkdir } from 'node:fs/promises';
+import { mkdtemp, writeFile, rename, rm, mkdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer } from 'node:net';
 import { inflateSync } from 'node:zlib';
-import { request as httpRequest, createServer as createHttpServer } from 'node:http';
+import { request as httpRequest, createServer as createHttpServer, type IncomingMessage } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
 import { CompactEncrypt, decodeJwt, importJWK, type JWK } from 'jose';
 import { DifPresentationExchangeService, Kms, WebDidResolver, type AgentContext, type SdJwtVcApi } from '@credo-ts/core';
@@ -28,6 +28,10 @@ if (previousImage) assert.match(previousImage, /^sha256:[a-f0-9]{64}$/);
 async function docker(...args: string[]) { return (await exec('docker', args, { maxBuffer: 2_000_000 })).stdout.trim(); }
 async function freePort() { const server = createServer(); await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve)); const port = (server.address() as { port: number }).port; await new Promise<void>(resolve => server.close(() => resolve())); return port; }
 async function waitFor(check: () => Promise<boolean>) { for (let i = 0; i < 100; i++) { try { if (await check()) return; } catch {} await delay(200); } throw Error('Service readiness timed out'); }
+function assertPrivateHeaders(response: Response) {
+  assert.equal(response.headers.get('cache-control'), 'no-store');
+  assert.equal(response.headers.get('referrer-policy'), 'no-referrer');
+}
 
 test('real modified-wallet roundtrip and durable single-attempt verifier', { timeout: 240_000 }, async t => {
   const label = `credspan-probe-${randomBytes(4).toString('hex')}`;
@@ -45,7 +49,7 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
   const management = { 'content-type': 'application/json', authorization: `Bearer ${apiKey}` };
   const origin = `http://127.0.0.1:${apiPort}`;
   async function post(path: string, body: unknown, headers: Record<string, string> = management) { return fetch(origin + path, { method: 'POST', headers, body: JSON.stringify(body) }); }
-  async function create() { const res = await post('/api/roundtrips', {}); assert.equal(res.status, 201); return await res.json() as { offer: string; request: string; sessionId: string }; }
+  async function create() { const res = await post('/api/roundtrips', {}); assert.equal(res.status, 201); assertPrivateHeaders(res); return await res.json() as { offer: string; request: string; sessionId: string }; }
   async function status(id: string) { const res = await fetch(`${origin}/api/roundtrips/${id}`, { headers: management }); assert.equal(res.status, 200); return await res.json() as { cryptographicState: string }; }
   async function stopSecond() {
     const child = second;
@@ -98,14 +102,28 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
     });
     await t.test('truthful preauthorized metadata and actual external holder roundtrip', async () => {
       const offerUri = new URL(first.offer).searchParams.get('credential_offer_uri')!;
-      const offer = await (await fetch(offerUri.replace(configEnv.PUBLIC_URL, origin))).json();
+      const offerResponse = await fetch(offerUri.replace(configEnv.PUBLIC_URL, origin));
+      assert.equal(offerResponse.status, 200);
+      assertPrivateHeaders(offerResponse);
+      const offer = await offerResponse.json();
       const issuerPath = new URL(offer.credential_issuer).pathname;
       const metadata = await (await fetch(`${origin}/.well-known/oauth-authorization-server${issuerPath}`)).json();
       assert.deepEqual(metadata.grant_types_supported, ['urn:ietf:params:oauth:grant-type:pre-authorized_code']);
       for (const name of ['response_types_supported', 'authorization_endpoint', 'authorization_challenge_endpoint', 'challenge_endpoint', 'pushed_authorization_request_endpoint', 'require_pushed_authorization_requests', 'code_challenge_methods_supported', 'authorization_response_iss_parameter_supported']) assert.equal(name in metadata, false);
       const issuerMetadata = await (await fetch(`${origin}/.well-known/openid-credential-issuer${issuerPath}`)).json();
       assert.equal('deferred_credential_endpoint' in issuerMetadata, false);
-      assert.equal((await fetch(metadata.jwks_uri.replace(configEnv.PUBLIC_URL, origin))).status, 200);
+      for (const [path, contentType] of [
+        [`/.well-known/openid-credential-issuer${issuerPath}`, 'application/json'],
+        [`${issuerPath}/.WELL-KNOWN/openid-credential-issuer/`, 'application/json'],
+        [new URL(metadata.jwks_uri).pathname, 'application/jwk-set+json'],
+      ]) {
+        const publicResponse = await fetch(origin + path);
+        assert.equal(publicResponse.status, 200, path);
+        assert.equal(publicResponse.headers.get('content-type')?.split(';')[0], contentType);
+        assert.equal(publicResponse.headers.get('cache-control'), null, path);
+        assert.equal(publicResponse.headers.get('referrer-policy'), null, path);
+        await publicResponse.text();
+      }
       const received = await walletPost(`/wallet/${walletId}/credentials/receive`, { offerUrl: first.offer, keyId });
       assert.equal(received.credentialIds.length, 1);
       credentialIds = received.credentialIds;
@@ -142,7 +160,10 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
     }
     async function requestData(flow: Awaited<ReturnType<typeof create>>) {
       const uri = new URL(flow.request).searchParams.get('request_uri')!;
-      const jwt = await (await fetch(uri.replace(configEnv.PUBLIC_URL, origin))).text();
+      const response = await fetch(uri.replace(configEnv.PUBLIC_URL, origin));
+      assert.equal(response.status, 200);
+      assertPrivateHeaders(response);
+      const jwt = await response.text();
       return decodeJwt(jwt) as { nonce: string; state: string; client_id: string; response_uri: string; client_metadata: { jwks: { keys: JWK[] } } };
     }
     async function envelope(request: Awaited<ReturnType<typeof requestData>>, payload: Record<string, unknown>) {
@@ -150,6 +171,49 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
       return new CompactEncrypt(Buffer.from(JSON.stringify(payload))).setProtectedHeader({ alg: 'ECDH-ES', enc: 'A256GCM', kid: jwk.kid, apv: Buffer.from(request.nonce).toString('base64url') }).encrypt(await importJWK(jwk, 'ECDH-ES'));
     }
     async function submit(uri: string, response: string, port = apiPort) { return fetch(uri.replace(configEnv.PUBLIC_URL, `http://127.0.0.1:${port}`), { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ response }) }); }
+    await t.test('credential route errors retain privacy headers before auth, parsing and fencing', async () => {
+      const flow = await create();
+      const offer = new URL(new URL(flow.offer).searchParams.get('credential_offer_uri')!);
+      const request = await requestData(flow);
+      const callback = new URL(request.response_uri);
+      const issuerPath = offer.pathname.split('/').slice(0, 3).join('/');
+      const invalidJson = { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{' };
+      for (const [path, init, status, error] of [
+        ['/API/roundtrips/', {}, 401, 'unauthorized'],
+        [offer.pathname, { headers: { origin: 'https://invalid.example' } }, 403, 'invalid_origin'],
+        [`${issuerPath}/ToKeN/`, invalidJson, 400, 'invalid_body'],
+        [`${issuerPath}/CrEdEnTiAl/`, invalidJson, 400, 'invalid_body'],
+        [callback.pathname + callback.search, invalidJson, 400, 'invalid_body'],
+      ] as const) {
+        const response = await fetch(origin + path, init);
+        assert.equal(response.status, status, path);
+        assertPrivateHeaders(response);
+        assert.deepEqual(await response.json(), { error });
+      }
+      for (const [host, status] of [[offer.host, 200], ['invalid.example', 421]] as const) {
+        const response = await new Promise<IncomingMessage>((resolve, reject) => {
+          const request = httpRequest(origin + offer.pathname, { headers: { host } }, resolve);
+          request.on('error', reject);
+          request.end();
+        });
+        response.resume();
+        assert.equal(response.statusCode, status);
+        assert.equal(response.headers['cache-control'], 'no-store');
+        assert.equal(response.headers['referrer-policy'], 'no-referrer');
+      }
+      const setFence = async (state: 'active' | 'fenced') => {
+        const pending = join(directory, 'generation.json.next');
+        await writeFile(pending, JSON.stringify({ generation: application!.runtime.fence.generation, state }), { mode: 0o600 });
+        await rename(pending, join(directory, 'generation.json'));
+      };
+      await setFence('fenced');
+      try {
+        const response = await fetch(origin + offer.pathname);
+        assert.equal(response.status, 503);
+        assertPrivateHeaders(response);
+        assert.deepEqual(await response.json(), { error: 'deployment_fenced' });
+      } finally { await setFence('active'); }
+    });
     await t.test('malformed boundaries create no arbitrary claims; encrypted PEX cannot reach sentinel', async () => {
       const flow = await create();
       const before = (await application!.runtime.agent.genericRecords.getAll()).length;
@@ -234,7 +298,7 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
       const getNonce = async () => {
         const response = await fetch(metadata.nonce_endpoint.replace(configEnv.PUBLIC_URL, origin), { method: 'POST' });
         assert.equal(response.status, 200);
-        assert.equal(response.headers.get('cache-control'), 'no-store');
+        assertPrivateHeaders(response);
         const { c_nonce } = await response.json();
         assert.equal(typeof c_nonce, 'string');
         return c_nonce as string;
@@ -287,6 +351,7 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
       assert.equal((await info(issued.id)).tokenConsumed, false);
       const responses = await Promise.all([token(issuer, code), token(issuer, code, secondPort)]);
       assert.deepEqual(responses.map(response => response.status).sort(), [200, 400]);
+      responses.forEach(assertPrivateHeaders);
       const tokenResponse = await responses.find(response => response.ok)!.json();
       assert.equal((await info(issued.id)).state, 'AccessTokenCreated');
       const body = { credential_configuration_id: 'membership', proofs: { jwt: [proof(issuer, await getNonce())] } };
@@ -297,6 +362,7 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
       assert.equal((await info(issued.id)).credentialAttempted, false);
       const credentials = await Promise.all([credential(issuer, tokenResponse.access_token, body), credential(issuer, tokenResponse.access_token, body, secondPort)]);
       assert.deepEqual(credentials.map(response => response.status).sort(), [200, 400]);
+      credentials.forEach(assertPrivateHeaders);
       const result = await credentials.find(response => response.ok)!.json();
       assert.equal(result.credentials.length, 1);
       const compact = result.credentials[0].credential as string;
@@ -515,7 +581,9 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
       const first = await present();
       assert.equal('name' in application!.runtime.agent.sdJwtVc.fromCompact(first.compact).prettyClaims, false, 'Default DCQL requests memberId without disclosing name');
       assert.equal((await result(first.flow.id)).accepted, false);
-      assert.equal((await submit(first.request.response_uri, first.encrypted)).status, 200);
+      const callback = await submit(first.request.response_uri, first.encrypted);
+      assert.equal(callback.status, 200);
+      assertPrivateHeaders(callback);
       presentationForOutage = first.flow.id;
       const accepted = await result(first.flow.id);
       assert.equal(accepted.accepted, true); assert.equal(accepted.memberId, 'status-member'); assert.equal(accepted.credentialId, issued.credentialId);
