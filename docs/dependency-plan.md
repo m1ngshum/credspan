@@ -37,6 +37,8 @@ The initial API selected native Askar PostgreSQL storage in place of Drizzle and
 
 The SDK generator uses a parser-specific `js-yaml` override. See [dependency patch provenance](dependency-patches.md) for its scope, validation and retirement criteria. The MCP server and Zod are direct runtime dependencies. The MCP client is test-only and MCP core is transitive.
 
-The API uses dev-only jose 6.2.18 to construct encrypted JARM negative-test responses. The [6.2.18 release](https://github.com/panva/jose/releases/tag/v6.2.18), checked on 2026-12-01, includes JWE error-handling fixes. Version 6.2.19 was still within the workspace’s 24-hour minimum release age at selection. Native build scripts are explicitly allowed only for Askar, koffi and cbor-extract. See [compatibility limits](compatibility.md) for residual installed advisories.
+The API pins dev-only jose 6.2.19 to construct encrypted JARM negative-test responses. Registry metadata checked on 2026-12-02 (HKT) records publication at `2026-11-30T18:06:07.075Z`. The workspace’s 24-hour minimum release age elapsed at `2026-12-01T18:06:07.075Z`. The release rejects boxed audience options during JWT claim validation. The JARM fixture decodes the request JWT and uses `importJWK` and `CompactEncrypt` for the response, with no audience validation options. [Registry metadata](https://registry.npmjs.org/jose) · [6.2.19 release notes](https://github.com/panva/jose/releases/tag/v6.2.19)
+
+Native build scripts are explicitly allowed only for Askar, koffi and cbor-extract. See [compatibility limits](compatibility.md) for residual installed advisories.
 
 On 2026-11-28, the [Credo 0.7.5 release](https://github.com/openwallet-foundation/credo-ts/releases/tag/v0.7.5) and npm package metadata were checked. OpenID4VC 0.7.5 requires Core 0.7.5 exactly, so the API updates Core, Node, Askar and OpenID4VC together. OAuth2 remains pinned to 0.6.0 and both OWF Askar packages remain pinned to 0.6.1.
