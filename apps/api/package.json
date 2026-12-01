@@ -32,7 +32,7 @@
   "devDependencies": {
     "@types/express": "5.0.6",
     "jose": "6.2.18",
-    "@playwright/test": "1.65.0",
+    "@playwright/test": "1.65.1",
     "@axe-core/playwright": "4.14.1",
     "@credspan/sdk": "workspace:*",
     "ajv": "8.20.0",
