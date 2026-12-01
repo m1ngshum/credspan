@@ -15,7 +15,8 @@ const post = async (base, path, body, key) => {
   const operation = ['receive', 'present', 'generate', 'revoke', 'token', 'credential', 'issuance-sessions', 'presentation-requests', 'wallet'].includes(last) ? last : 'request';
   let response;
   try {
-    response = await fetch(base + path, { method: 'POST', headers: { 'content-type': 'application/json', ...(key ? { authorization: 'Bearer ' + key } : {}) }, body: JSON.stringify(body), signal: AbortSignal.timeout(10000) });
+    const form = body instanceof URLSearchParams;
+    response = await fetch(base + path, { method: 'POST', headers: { ...(form ? {} : { 'content-type': 'application/json' }), ...(key ? { authorization: 'Bearer ' + key } : {}) }, body: form ? body : JSON.stringify(body), signal: AbortSignal.timeout(10000) });
     assert.ok(response.ok); return await response.json();
   } catch (error) { throw Error(`Synthetic ${operation} ${error?.name === 'TimeoutError' ? 'timeout' : response ? `HTTP ${response.status} response failure` : 'transport failure'}`); }
 };
@@ -81,7 +82,9 @@ test('real local edge, least privilege, stale worker, authenticated restore and 
     const generation = JSON.parse(await readFile(join(source.controlDirectory, 'generation.json'))).generation;
     psql(source, 'CREATE SCHEMA unrelated AUTHORIZATION credspan_owner; CREATE TABLE unrelated.sentinel(value text); ALTER TABLE unrelated.sentinel OWNER TO credspan_owner; INSERT INTO unrelated.sentinel VALUES(\'preserve\');', source.storeId);
     const archive = join(directory, 'before-redemption.enc'); await backup(source, archive);
-    const token = await post(client.base, new URL(issuer).pathname + '/token', { grant_type: 'urn:ietf:params:oauth:grant-type:pre-authorized_code', 'pre-authorized_code': grantCode });
+    const tokenPath = new URL(issuer).pathname + '/token';
+    const tokenBody = new URLSearchParams({ grant_type: 'urn:ietf:params:oauth:grant-type:pre-authorized_code', 'pre-authorized_code': grantCode });
+    const token = await post(client.base, tokenPath, tokenBody);
     await client.revoke(issued.credentialId); assert.equal((await client.result(request.id)).accepted, false);
     stage = 'paused-native-write-retirement';
     await t.test('paused real native INSERT cannot reconnect after retirement; stale HTTP stays fenced', async () => {
@@ -112,9 +115,8 @@ test('real local edge, least privilege, stale worker, authenticated restore and 
     assert.equal(psql(target, 'SELECT value FROM unrelated.sentinel;', target.storeId, true), 'preserve');
     stage = 'retired-cohort-rejection';
     const current = await api(target);
-    for (const [path, body, key] of [[new URL(issuer).pathname + '/token', { grant_type: 'urn:ietf:params:oauth:grant-type:pre-authorized_code', 'pre-authorized_code': grantCode }], [new URL(issuer).pathname + '/credential', { credential_configuration_id: 'membership', proofs: { jwt: ['expired-cohort-proof'] } }, token.access_token]]) {
-      assert.equal((await fetch(current.base + path, { method: 'POST', headers: { 'content-type': 'application/json', ...(key ? { authorization: 'Bearer ' + key } : {}) }, body: JSON.stringify(body) })).status, 404);
-    }
+    assert.equal((await fetch(current.base + tokenPath, { method: 'POST', body: tokenBody })).status, 404);
+    assert.equal((await fetch(current.base + new URL(issuer).pathname + '/credential', { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer ' + token.access_token }, body: JSON.stringify({ credential_configuration_id: 'membership', proofs: { jwt: ['expired-cohort-proof'] } }) })).status, 404);
     assert.equal((await fetch(current.base + new URL(new URL(pending.request).searchParams.get('request_uri')).pathname)).status, 404);
     const oldHolderId = compose(source, ['ps', '-q', 'wallet']); docker(['network', 'connect', target.name + '_default', oldHolderId]);
     const rejectRequest = await current.request(); let oldRejected = false; try { const result = await wallet.present(rejectRequest.request); oldRejected = result.transmission_success !== true; } catch { oldRejected = true; } assert.equal(oldRejected, true); assert.equal((await current.result(rejectRequest.id)).accepted, false);
