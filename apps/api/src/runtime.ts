@@ -197,7 +197,7 @@ export async function createRuntime(app: Express, config: Config, maintenance?: 
       const session = args[1];
       if (args[2] === OpenId4VcVerificationSessionState.ResponseVerified) {
         const token = presentationToken(session.authorizationResponsePayload?.vp_token);
-        const deadline = await verificationPolicy.receipt(session.id, token, session.requestPayload.client_id!, session.requestPayload.nonce, session.expiresAt!);
+        const deadline = await verificationPolicy.receipt(session, token, session.requestPayload.client_id!, session.requestPayload.nonce);
         await updateVerification(...args);
         fence.assert();
         if (deadline <= Date.now()) throw Error('Presentation authorization or credential expired while persisting result');
@@ -230,7 +230,7 @@ export async function createRuntime(app: Express, config: Config, maintenance?: 
         const session = await agent.openid4vc.verifier.getVerificationSessionById(id);
         if (session.verifierId !== verifierId) throw new RecordNotFoundError('Unknown presentation', { recordType: 'VerificationSession' });
         if (session.state !== 'ResponseVerified') return { id, accepted: false, checkedAt: new Date().toISOString() };
-        const result = await verificationPolicy.result(id, presentationToken(session.authorizationResponsePayload?.vp_token), session.requestPayload.client_id!, session.requestPayload.nonce, session.expiresAt!);
+        const result = await verificationPolicy.result(session, presentationToken(session.authorizationResponsePayload?.vp_token), session.requestPayload.client_id!, session.requestPayload.nonce);
         fence.assert(); return result;
       }, identity: { did, kid, keyId, issuerId, verifierId, generation: fence.generation, cohortId: activeCohort }, createIssuance,
       async issuanceStatus(id: string) {

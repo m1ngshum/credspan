@@ -589,6 +589,24 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
       assert.equal(accepted.accepted, true); assert.equal(accepted.memberId, 'status-member'); assert.equal(accepted.credentialId, issued.credentialId);
       assert.equal('name' in accepted, false); assert.equal('vp_token' in accepted, false);
       assert.ok(accepted.verifiedAt && accepted.checkedAt && accepted.authorizationExpiresAt);
+      const storedSession = await application!.runtime.agent.openid4vc.verifier.getVerificationSessionById(first.flow.id);
+      const storedReceipt = await application!.runtime.agent.genericRecords.findById(`credspan:verification-receipt:${first.flow.id}`);
+      assert.ok(storedReceipt);
+      const proofIssuedAt = application!.runtime.agent.sdJwtVc.fromCompact(first.compact).kbJwt?.payload.iat;
+      assert.ok(typeof proofIssuedAt === 'number');
+      assert.ok(proofIssuedAt >= Math.floor(storedSession.createdAt.getTime() / 1000));
+      assert.ok(proofIssuedAt <= Date.parse(accepted.verifiedAt) / 1000);
+      try {
+        storedReceipt.content.verifiedAt = new Date(storedSession.createdAt.getTime() - 1).toISOString();
+        await application!.runtime.agent.genericRecords.update(storedReceipt);
+        const corrupted = await fetch(`${origin}/api/presentation-requests/${first.flow.id}/result`, { headers: management });
+        assert.equal(corrupted.status, 503, 'A receipt predating its session must fail closed');
+        await corrupted.text();
+      } finally {
+        storedReceipt.content.verifiedAt = accepted.verifiedAt;
+        await application!.runtime.agent.genericRecords.update(storedReceipt);
+      }
+      assert.equal((await result(first.flow.id)).verifiedAt, accepted.verifiedAt);
       assert.equal((await submit(first.request.response_uri, first.encrypted)).status, 400);
       const policy = application!.runtime.policy;
       const original = policy.statusToken;

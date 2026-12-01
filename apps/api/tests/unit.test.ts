@@ -59,6 +59,17 @@ test('status policy rejects stale, future, missing-expiry, malformed and imperso
   assert.throws(() => validateStatusToken(token(payload, { alg: 'EdDSA', typ: 'statuslist+jwt', kid: 'did:key:attacker#key' }), uri, did, kid, now));
 });
 
+test('holder proof issuance time is bounded by the original presentation window', async () => {
+  const { validatePresentationProofTime } = await import('../src/verification.js');
+  const firstSecond = 2_000_000_000;
+  const createdAt = firstSecond * 1000 + 750;
+  const verifiedAt = createdAt + 1500;
+  for (const iat of [firstSecond, firstSecond + 1, verifiedAt / 1000]) validatePresentationProofTime(iat, createdAt, verifiedAt);
+  for (const iat of [firstSecond - 1, verifiedAt / 1000 + 0.001, undefined, null, String(firstSecond), NaN, Infinity]) {
+    assert.throws(() => validatePresentationProofTime(iat, createdAt, verifiedAt), /outside the verification window/);
+  }
+});
+
 test('status allocation retries only native duplicates and never hides storage errors', async () => {
   const { createVerificationPolicy } = await import('../src/verification.js');
   const { RecordDuplicateError } = await import('@credo-ts/core');

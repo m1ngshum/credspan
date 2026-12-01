@@ -1,5 +1,6 @@
 import { randomInt } from 'node:crypto';
 import { Agent, GenericRecord, InjectionSymbols, RecordDuplicateError, RecordNotFoundError, type StorageService } from '@credo-ts/core';
+import type { OpenId4VcVerificationSessionRecord } from '@credo-ts/openid4vc';
 
 export const STATUS_LENGTH = 1024;
 export const STATUS_TTL = 30;
@@ -9,6 +10,20 @@ const allocationId = (cohort: string, index: number) => `credspan:status-index:$
 const revocationId = (cohort: string, index: number) => `credspan:revocation:${cohort}:${index}`;
 export const credentialRecordId = (id: string) => `credspan:credential:${id}`;
 const receiptId = (id: string) => `credspan:verification-receipt:${id}`;
+
+type PresentationSession = Pick<OpenId4VcVerificationSessionRecord, 'id' | 'createdAt' | 'expiresAt'>;
+
+export function validatePresentationProofTime(issuedAt: unknown, sessionCreatedAt: number, verifiedAt: number) {
+  // RFC 9901 §7.3. Allow whole-second wallet timestamps in the request's creation second.
+  if (typeof issuedAt !== 'number' || !Number.isFinite(issuedAt) || issuedAt < Math.floor(sessionCreatedAt / 1000) || issuedAt > verifiedAt / 1000) throw Error('Holder proof issued outside the verification window');
+}
+
+function presentationWindow(session: PresentationSession, verifiedAt: number) {
+  const createdAt = session.createdAt.getTime();
+  const expiresAt = session.expiresAt?.getTime();
+  if (!Number.isFinite(createdAt) || !Number.isFinite(verifiedAt) || expiresAt === undefined || !Number.isFinite(expiresAt) || verifiedAt < createdAt || verifiedAt >= expiresAt) throw Error('Invalid presentation session timing');
+  return { createdAt, expiresAt };
+}
 
 function jwtPart(compact: string, part: number): Record<string, any> {
   const value = JSON.parse(Buffer.from(compact.split('.')[part], 'base64url').toString());
@@ -74,28 +89,37 @@ export function createVerificationPolicy(agent: Agent, publicUrl: string, did: s
     if (allocation?.content.credentialId !== payload.jti || await agent.genericRecords.findById(revocationId(cohort, Number(index)))) throw Error('Credential revoked or allocation unknown');
     const result = await agent.sdJwtVc.verify({ compactSdJwtVc: compact, keyBinding: { audience, nonce }, trustedIssuers: trustedIssuers(), requiredClaimKeys: ['memberId', 'status', 'jti', 'exp', 'vct'] });
     if (!result.isValid || await agent.genericRecords.findById(revocationId(cohort, Number(index))) || Number(payload.exp) <= Math.floor(Date.now() / 1000)) throw Error('Credential proof/status verification failed');
-    return { credentialId: payload.jti, memberId: payload.memberId, expiresAt: new Date(Number(payload.exp) * 1000).toISOString() };
+    return { proofIssuedAt: decoded.kbJwt.payload.iat, claims: { credentialId: payload.jti, memberId: payload.memberId, expiresAt: new Date(Number(payload.exp) * 1000).toISOString() } };
   }
-  async function receipt(sessionId: string, compact: string, audience: string, nonce: string, expiresAt: Date) {
-    const claims = await verify(compact, audience, nonce);
-    const deadline = Math.min(expiresAt.getTime(), Date.parse(claims.expiresAt));
-    if (!Number.isFinite(deadline) || deadline <= Date.now()) throw Error('Presentation authorization or credential expired');
-    const verifiedAt = new Date().toISOString();
-    await agent.genericRecords.save({ id: receiptId(sessionId), content: { verifiedAt, authorizationExpiresAt: expiresAt.toISOString(), ...claims } });
+  async function receipt(session: PresentationSession, compact: string, audience: string, nonce: string) {
+    const { claims, proofIssuedAt } = await verify(compact, audience, nonce);
+    const verifiedAt = Date.now();
+    const { createdAt, expiresAt } = presentationWindow(session, verifiedAt);
+    validatePresentationProofTime(proofIssuedAt, createdAt, verifiedAt);
+    const deadline = Math.min(expiresAt, Date.parse(claims.expiresAt));
+    if (deadline <= verifiedAt) throw Error('Presentation authorization or credential expired');
+    await agent.genericRecords.save({ id: receiptId(session.id), content: { verifiedAt: new Date(verifiedAt).toISOString(), authorizationExpiresAt: new Date(expiresAt).toISOString(), ...claims } });
     if (deadline <= Date.now()) throw Error('Presentation authorization or credential expired while persisting receipt');
     return deadline;
   }
-  async function result(sessionId: string, compact: string | undefined, audience: string, nonce: string, originalExpiresAt: Date) {
-    const receipt = await agent.genericRecords.findById(receiptId(sessionId));
+  async function result(session: PresentationSession, compact: string | undefined, audience: string, nonce: string) {
+    const receipt = await agent.genericRecords.findById(receiptId(session.id));
     const checkedAt = new Date().toISOString();
-    if (!receipt) return { id: sessionId, accepted: false, checkedAt };
+    if (!receipt) return { id: session.id, accepted: false, checkedAt };
     const verifiedAt = receipt.content.verifiedAt, authorizationExpiresAt = receipt.content.authorizationExpiresAt;
-    if (typeof verifiedAt !== 'string' || typeof authorizationExpiresAt !== 'string' || !Number.isFinite(Date.parse(verifiedAt)) || !Number.isFinite(Date.parse(authorizationExpiresAt)) || new Date(verifiedAt).toISOString() !== verifiedAt || new Date(authorizationExpiresAt).toISOString() !== authorizationExpiresAt || Date.parse(verifiedAt) > Date.now() || Date.parse(verifiedAt) > Date.parse(authorizationExpiresAt) || Date.parse(authorizationExpiresAt) !== originalExpiresAt.getTime()) throw Error('Invalid persisted verification receipt');
-    const historical = { id: sessionId, verifiedAt: receipt.content.verifiedAt, authorizationExpiresAt: receipt.content.authorizationExpiresAt, checkedAt };
-    if (!compact || Date.parse(String(receipt.content.authorizationExpiresAt)) <= Date.now()) return { ...historical, checkedAt: new Date().toISOString(), accepted: false };
-    try { const claims = await verify(compact, audience, nonce); if (Date.parse(String(receipt.content.authorizationExpiresAt)) <= Date.now()) return { ...historical, checkedAt: new Date().toISOString(), accepted: false }; return { ...historical, checkedAt: new Date().toISOString(), accepted: true, ...claims }; }
+    const verifiedTime = typeof verifiedAt === 'string' ? Date.parse(verifiedAt) : NaN;
+    const { createdAt, expiresAt: authorizationDeadline } = presentationWindow(session, verifiedTime);
+    if (verifiedTime > Date.now() || new Date(verifiedTime).toISOString() !== verifiedAt || new Date(authorizationDeadline).toISOString() !== authorizationExpiresAt) throw Error('Invalid persisted verification receipt');
+    const historical = { id: session.id, verifiedAt, authorizationExpiresAt, checkedAt };
+    if (!compact || authorizationDeadline <= Date.now()) return { ...historical, checkedAt: new Date().toISOString(), accepted: false };
+    try {
+      const { claims, proofIssuedAt } = await verify(compact, audience, nonce);
+      validatePresentationProofTime(proofIssuedAt, createdAt, verifiedTime);
+      if (authorizationDeadline <= Date.now()) return { ...historical, checkedAt: new Date().toISOString(), accepted: false };
+      return { ...historical, checkedAt: new Date().toISOString(), accepted: true, ...claims };
+    }
     catch { return { ...historical, checkedAt: new Date().toISOString(), accepted: false }; }
   }
-  return { uri, cohort, credential, allocate, statusToken, revoke, verify, receipt, result, trustedIssuers };
+  return { uri, cohort, credential, allocate, statusToken, revoke, receipt, result, trustedIssuers };
 }
 export type VerificationPolicy = ReturnType<typeof createVerificationPolicy>;
