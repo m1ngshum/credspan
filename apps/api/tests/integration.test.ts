@@ -136,6 +136,8 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
       const presented = await walletPost(`/wallet/${walletId}/credentials/present`, { requestUrl: first.request });
       assert.equal(presented.transmission_success, true);
       assert.equal((await status(first.sessionId)).cryptographicState, 'ResponseVerified');
+      assert.deepEqual(metadata.token_endpoint_auth_methods_supported, ['none']);
+      assert.equal(metadata['pre-authorized_grant_anonymous_access_supported'], true);
     });
     if (/^[a-f0-9]{64}$/.test(await docker('image', 'inspect', image, '--format', '{{index .Config.Labels "credspan.access.patch.sha256"}}'))) {
       await t.test('actual hosted wallet transport strips foreign-origin Access headers and refuses redirects', async () => {

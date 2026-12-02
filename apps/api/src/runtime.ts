@@ -57,6 +57,8 @@ export function installPreauthorizedMetadata(service: OpenId4VcIssuerService) {
     for (const server of metadata.authorizationServers) {
       if (server.issuer !== metadata.credentialIssuer.credential_issuer) continue;
       server.grant_types_supported = [PREAUTHORIZED];
+      // RFC 8414 defaults to client_secret_basic when this field is absent.
+      Object.assign(server, { token_endpoint_auth_methods_supported: ['none'] });
       // OID4VCI final §12.2 permits omission for this preauthorized-only profile.
       for (const key of ['authorization_endpoint', 'authorization_challenge_endpoint', 'challenge_endpoint', 'response_types_supported', 'pushed_authorization_request_endpoint', 'require_pushed_authorization_requests', 'code_challenge_methods_supported', 'authorization_response_iss_parameter_supported']) delete (server as Record<string, unknown>)[key];
     }
