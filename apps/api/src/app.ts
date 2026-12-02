@@ -67,7 +67,7 @@ export async function createApplication(config: Config) {
   });
   // Reject legacy/plaintext submissions before any PEX path; generated requests use encrypted JARM.
   server.post('/verifier/:verifierId/authorize', (request, response, next) => {
-    if (typeof request.query.session !== 'string' || !/^[a-f0-9-]{36}$/.test(request.query.session) || !request.body || Object.keys(request.body).length !== 1 || typeof request.body.response !== 'string') { response.status(400).json({ error: 'invalid_request' }); return; }
+    if (!request.is('application/x-www-form-urlencoded') || typeof request.query.session !== 'string' || !/^[a-f0-9-]{36}$/.test(request.query.session) || !request.body || Object.keys(request.body).length !== 1 || typeof request.body.response !== 'string') { response.status(400).json({ error: 'invalid_request' }); return; }
     next();
   });
   const runtime = await createRuntime(server, config);

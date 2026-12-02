@@ -170,7 +170,7 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
       const jwk = request.client_metadata.jwks.keys[0];
       return new CompactEncrypt(Buffer.from(JSON.stringify(payload))).setProtectedHeader({ alg: 'ECDH-ES', enc: 'A256GCM', kid: jwk.kid, apv: Buffer.from(request.nonce).toString('base64url') }).encrypt(await importJWK(jwk, 'ECDH-ES'));
     }
-    async function submit(uri: string, response: string, port = apiPort) { return fetch(uri.replace(configEnv.PUBLIC_URL, `http://127.0.0.1:${port}`), { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ response }) }); }
+    async function submit(uri: string, response: string, port = apiPort) { return fetch(uri.replace(configEnv.PUBLIC_URL, `http://127.0.0.1:${port}`), { method: 'POST', body: new URLSearchParams({ response }) }); }
     await t.test('credential route errors retain privacy headers before auth, parsing and fencing', async () => {
       const flow = await create();
       const offer = new URL(new URL(flow.offer).searchParams.get('credential_offer_uri')!);
@@ -217,10 +217,10 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
     await t.test('malformed boundaries create no arbitrary claims; encrypted PEX cannot reach sentinel', async () => {
       const flow = await create();
       const before = (await application!.runtime.agent.genericRecords.getAll()).length;
-      assert.equal((await post(`/verifier/${randomUUID()}/authorize?session=${randomUUID()}`, { response: 'garbage' })).status, 404);
+      assert.equal((await submit(`${origin}/verifier/${randomUUID()}/authorize?session=${randomUUID()}`, 'garbage')).status, 404);
       const request = await requestData(flow);
-      assert.equal((await post(new URL(request.response_uri).pathname + new URL(request.response_uri).search, { presentation_submission: {}, vp_token: {} })).status, 400);
-      assert.equal((await post(new URL(request.response_uri).pathname + new URL(request.response_uri).search, { response: 'x'.repeat(33_000) })).status, 413);
+      assert.equal((await fetch(request.response_uri.replace(configEnv.PUBLIC_URL, origin), { method: 'POST', body: new URLSearchParams({ presentation_submission: '{}', vp_token: '{}' }) })).status, 400);
+      assert.equal((await submit(request.response_uri, 'x'.repeat(33_000))).status, 413);
       assert.equal((await application!.runtime.agent.genericRecords.getAll()).length, before);
       const response = await envelope(request, { state: request.state, vp_token: { membership: ['not-a-credential'] }, presentation_submission: { id: 'pex', definition_id: 'legacy', descriptor_map: [] } });
       assert.equal((await submit(request.response_uri, response)).status, 400);
@@ -232,6 +232,19 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
       second = spawn(process.execPath, [new URL('../src/main.js', import.meta.url).pathname], { env: { ...configEnv, PORT: String(secondPort), ...overrides }, stdio: ['ignore', 'ignore', 'ignore'] });
       await waitFor(async () => (await fetch(`http://127.0.0.1:${secondPort}/api/roundtrips/${first.sessionId}`, { headers: management })).ok);
     };
+    await t.test('direct_post.jwt rejects JSON without consuming the presentation attempt', async () => {
+      const flow = await create(), request = await requestData(flow);
+      const built = await walletPost(`/wallet/${walletId}/credentials/present/build-vp-token`, { requestUrl: flow.request, selectedCredentialIds: { membership: credentialIds } });
+      const vpToken = typeof built.vpToken === 'string' ? JSON.parse(built.vpToken) : built.vpToken;
+      const response = await envelope(request, { state: request.state, vp_token: vpToken });
+      const callback = new URL(request.response_uri);
+      const rejected = await post(callback.pathname + callback.search, { response }, { 'content-type': 'application/json' });
+      assert.equal(rejected.status, 400);
+      assertPrivateHeaders(rejected);
+      assert.deepEqual(await rejected.json(), { error: 'invalid_request' });
+      assert.equal((await submit(request.response_uri, response)).status, 200);
+      assert.equal((await status(flow.sessionId)).cryptographicState, 'ResponseVerified');
+    });
     await t.test('two independent processes admit one concurrent response; restart preserves claim', async () => {
       await startSecond();
       const flow = await create(), request = await requestData(flow);
