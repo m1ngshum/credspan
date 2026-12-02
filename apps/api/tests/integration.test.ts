@@ -572,11 +572,15 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
       assert.equal(missingProof.status, 400);
       assertPrivateHeaders(missingProof);
       assert.deepEqual(await missingProof.json(), { error: 'invalid_proof' });
-      assert.equal((await credential(issuer, tokenResponse.access_token, { ...body, credentialId: 'forged' })).status, 400);
+      const unsupportedIdentifier = { ...body, credential_identifier: 'unsupported' };
+      const invalidIdentifier = await credential(issuer, tokenResponse.access_token, unsupportedIdentifier);
+      assert.equal(invalidIdentifier.status, 400);
+      assert.deepEqual(await invalidIdentifier.json(), { error: 'invalid_credential_request' });
       assert.equal((await credential(issuer, tokenResponse.access_token, { credential_configuration_id: 'membership', proofs: { jwt: [body.proofs.jwt[0], body.proofs.jwt[0]] } })).status, 400);
-      for (const suffix of ['CREDENTIAL', 'credential/', 'CrEdEnTiAl/']) assert.equal((await fetch(`${issuer}/${suffix}`.replace(configEnv.PUBLIC_URL, origin), { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${tokenResponse.access_token}` }, body: JSON.stringify({ ...body, credentialId: 'forged' }) })).status, 400);
+      for (const suffix of ['CREDENTIAL', 'credential/', 'CrEdEnTiAl/']) assert.equal((await fetch(`${issuer}/${suffix}`.replace(configEnv.PUBLIC_URL, origin), { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${tokenResponse.access_token}` }, body: JSON.stringify(unsupportedIdentifier) })).status, 400);
       assert.equal((await info(issued.id)).credentialAttempted, false);
-      const credentials = await Promise.all([credential(issuer, tokenResponse.access_token, body), credential(issuer, tokenResponse.access_token, body, secondPort)]);
+      const extendedBody = { ...body, credentialId: 'forged' };
+      const credentials = await Promise.all([credential(issuer, tokenResponse.access_token, extendedBody), credential(issuer, tokenResponse.access_token, extendedBody, secondPort)]);
       assert.deepEqual(credentials.map(response => response.status).sort(), [200, 400]);
       credentials.forEach(assertPrivateHeaders);
       const result = await credentials.find(response => response.ok)!.json();
