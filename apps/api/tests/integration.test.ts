@@ -376,7 +376,10 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
       const tokenResponse = await responses.find(response => response.ok)!.json();
       assert.equal((await info(issued.id)).state, 'AccessTokenCreated');
       const body = { credential_configuration_id: 'membership', proofs: { jwt: [proof(issuer, await getNonce())] } };
-      assert.ok([401, 403].includes((await credential(issuer, 'invalid-token', body)).status));
+      const invalidToken = await credential(issuer, 'invalid-token', body);
+      assert.equal(invalidToken.status, 401);
+      assert.match(invalidToken.headers.get('www-authenticate') ?? '', /^Bearer error="invalid_token"(?:,|$)/);
+      assertPrivateHeaders(invalidToken);
       assert.equal((await credential(issuer, tokenResponse.access_token, { ...body, credentialId: 'forged' })).status, 400);
       assert.equal((await credential(issuer, tokenResponse.access_token, { credential_configuration_id: 'membership', proofs: { jwt: [body.proofs.jwt[0], body.proofs.jwt[0]] } })).status, 400);
       for (const suffix of ['CREDENTIAL', 'credential/', 'CrEdEnTiAl/']) assert.equal((await fetch(`${issuer}/${suffix}`.replace(configEnv.PUBLIC_URL, origin), { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${tokenResponse.access_token}` }, body: JSON.stringify({ ...body, credentialId: 'forged' }) })).status, 400);
