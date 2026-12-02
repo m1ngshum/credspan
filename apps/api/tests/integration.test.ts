@@ -112,6 +112,19 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
       assert.ok([400, 401].includes(duplicateStatus), 'Duplicate authorization must be rejected by the HTTP parser or authentication boundary');
       for (const body of [{ version: 'v1.draft21' }, { presentationExchange: {} }, { format: 'jwt_vc_json' }, { name: 'real subject' }, []]) assert.equal((await post('/api/roundtrips', body)).status, 400);
     });
+    await t.test('credential endpoint requires JSON for unencrypted requests', async () => {
+      const path = `/issuer/${application!.runtime.identity.issuerId}/credential`;
+      const body = { credential_configuration_id: 'membership' };
+      const form = await fetch(origin + path, { method: 'POST', body: new URLSearchParams(body) });
+      assert.equal(form.status, 400);
+      assertPrivateHeaders(form);
+      assert.deepEqual(await form.json(), { error: 'invalid_credential_request' });
+
+      const json = await post(path, body, { 'content-type': 'application/json; charset=utf-8' });
+      assert.equal(json.status, 400);
+      assertPrivateHeaders(json);
+      assert.deepEqual(await json.json(), { error: 'invalid_proof' });
+    });
     await t.test('credential endpoint accepts case-insensitive Bearer with one or more spaces', async credentialTest => {
       const { publicKey, privateKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
       const jwk = publicKey.export({ format: 'jwk' });

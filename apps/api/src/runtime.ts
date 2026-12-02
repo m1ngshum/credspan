@@ -169,6 +169,8 @@ export async function createRuntime(app: Express, config: Config, maintenance?: 
     next();
   });
   app.post(issuerRoute(issuerConfig.credentialEndpointPath), (request, response, next) => {
+    // OpenID4VCI 1.0 §8.2 requires JSON for unencrypted credential requests.
+    if (!request.is('application/json')) { response.status(400).json({ error: 'invalid_credential_request' }); return; }
     const body = request.body;
     if (!body || typeof body !== 'object' || Object.keys(body).some(key => !['credential_configuration_id', 'proofs'].includes(key)) || typeof body.credential_configuration_id !== 'string' || !body.credential_configuration_id) { response.status(400).json({ error: 'invalid_credential_request' }); return; }
     if (body.credential_configuration_id !== 'membership') { response.status(400).json({ error: 'unknown_credential_configuration' }); return; }
