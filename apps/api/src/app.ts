@@ -57,13 +57,13 @@ export async function createApplication(config: Config) {
   server.use(((error, _request, response, _next) => { response.status(error?.type === 'entity.too.large' ? 413 : 400).json({ error: 'invalid_body' }); }) as import('express').ErrorRequestHandler);
   server.use('/api', (request, response, next) => {
     const authorizationCount = request.rawHeaders.filter((_value, index) => index % 2 === 0 && request.rawHeaders[index].toLowerCase() === 'authorization').length;
-    if (authorizationCount !== 1) { response.status(401).json({ error: 'unauthorized' }); return; }
-    const authorization = request.headers.authorization;
-    if (!authorization?.startsWith('Bearer ') || authorization.slice(7).includes(' ')) { response.status(401).json({ error: 'unauthorized' }); return; }
-    const supplied = Buffer.from(authorization.slice(7));
-    const expected = Buffer.from(config.apiKey);
-    if (supplied.length !== expected.length || !timingSafeEqual(supplied, expected)) { response.status(401).json({ error: 'unauthorized' }); return; }
-    next();
+    const bearer = request.headers.authorization?.match(/^Bearer +([^ ]+)$/i);
+    if (authorizationCount === 1 && bearer) {
+      const supplied = Buffer.from(bearer[1]);
+      const expected = Buffer.from(config.apiKey);
+      if (supplied.length === expected.length && timingSafeEqual(supplied, expected)) { next(); return; }
+    }
+    response.set('WWW-Authenticate', 'Bearer realm="credspan-management"').status(401).json({ error: 'unauthorized' });
   });
   // Reject legacy/plaintext submissions before any PEX path; generated requests use encrypted JARM.
   server.post('/verifier/:verifierId/authorize', (request, response, next) => {
