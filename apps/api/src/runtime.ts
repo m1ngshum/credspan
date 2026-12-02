@@ -190,9 +190,14 @@ export async function createRuntime(app: Express, config: Config, maintenance?: 
     request.body = { credential_configuration_id: body.credential_configuration_id, proofs: body.proofs };
     const authorizationCount = request.rawHeaders.filter((name, index) => index % 2 === 0 && name.toLowerCase() === 'authorization').length;
     if (authorizationCount > 1) { response.status(400).json({ error: 'invalid_request' }); return; }
-    // RFC 6750 §2.1 permits multiple spaces. OAuth2 0.6.0 splits on a single space.
     const authorization = request.headers.authorization;
-    if (authorization) request.headers.authorization = authorization.replace(/^Bearer {2,}([A-Za-z0-9._~+/-]+=*)$/i, 'Bearer $1');
+    if (!authorization) {
+      // RFC 6750 §3 calls for a Bearer challenge without an error when credentials are absent.
+      response.set('WWW-Authenticate', 'Bearer realm="credspan-credential"').status(401).end();
+      return;
+    }
+    // RFC 6750 §2.1 permits multiple spaces. OAuth2 0.6.0 splits on a single space.
+    request.headers.authorization = authorization.replace(/^Bearer {2,}([A-Za-z0-9._~+/-]+=*)$/i, 'Bearer $1');
     const status = response.status.bind(response);
     response.status = code => {
       // Credo 0.7.5 sets the challenge before sending 403. RFC 6750 §3.1 uses 401 for invalid tokens.
