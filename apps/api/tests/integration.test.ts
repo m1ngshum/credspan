@@ -190,6 +190,7 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
         ['grant_type=refresh_token&refresh_token=one&refresh_token=two', 'invalid_request'],
         ['grant_type=refresh_token&grant_type=authorization_code', 'invalid_request'],
         [{ grant_type: PREAUTHORIZED, 'pre-authorized_code': 'unused-code-value', tx_code: '1234' }, 'invalid_request'],
+        [{ grant_type: PREAUTHORIZED, 'pre-authorized_code': 'unused-code-value', scope: 'membership' }, 'invalid_request'],
       ] as const) {
         const response = await fetch(endpoint, { method: 'POST', body: new URLSearchParams(form) });
         assert.equal(response.status, 400);
@@ -198,29 +199,65 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
       }
     });
 
-    await t.test('token endpoint treats a valueless client identifier as omitted', async () => {
+    await t.test('token endpoint treats valueless optional parameters as omitted', async () => {
+      for (const parameter of ['client_id', 'scope']) {
+        const flow = await create();
+        const offerUrl = new URL(flow.offer).searchParams.get('credential_offer_uri')!;
+        const offer = await (await fetch(origin + new URL(offerUrl).pathname)).json();
+        const issuerPath = new URL(offer.credential_issuer).pathname;
+        const metadata = await (await fetch(`${origin}/.well-known/oauth-authorization-server${issuerPath}`)).json();
+        const endpoint = origin + new URL(metadata.token_endpoint).pathname;
+        const body = new URLSearchParams({
+          grant_type: PREAUTHORIZED,
+          'pre-authorized_code': offer.grants[PREAUTHORIZED]['pre-authorized_code'],
+          [parameter]: '',
+        });
+        const duplicate = new URLSearchParams(body);
+        duplicate.append(parameter, '');
+        const rejected = await fetch(endpoint, { method: 'POST', body: duplicate });
+        assert.equal(rejected.status, 400, `repeated ${parameter}`);
+        assert.deepEqual(await rejected.json(), { error: 'invalid_request' });
+        const response = await fetch(endpoint, { method: 'POST', body });
+        assert.equal(response.status, 200, `empty ${parameter}`);
+        assertPrivateHeaders(response);
+        assert.equal(typeof (await response.json()).access_token, 'string');
+      }
+    });
+
+    await t.test('token endpoint ignores an unrecognized request parameter', async () => {
       const flow = await create();
       const offerUrl = new URL(flow.offer).searchParams.get('credential_offer_uri')!;
       const offer = await (await fetch(origin + new URL(offerUrl).pathname)).json();
-      const issuerPath = new URL(offer.credential_issuer).pathname;
-      const metadata = await (await fetch(`${origin}/.well-known/oauth-authorization-server${issuerPath}`)).json();
-      const endpoint = origin + new URL(metadata.token_endpoint).pathname;
+      const endpoint = origin + new URL(offer.credential_issuer).pathname + '/token';
       const body = new URLSearchParams({
         grant_type: PREAUTHORIZED,
         'pre-authorized_code': offer.grants[PREAUTHORIZED]['pre-authorized_code'],
-        client_id: '',
+        wallet_extension: 'example',
       });
       const duplicate = new URLSearchParams(body);
-      duplicate.append('client_id', '');
+      duplicate.append('wallet_extension', 'another-value');
       const rejected = await fetch(endpoint, { method: 'POST', body: duplicate });
       assert.equal(rejected.status, 400);
       assert.deepEqual(await rejected.json(), { error: 'invalid_request' });
+      const duplicateDiscardedName = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: `${body}&__proto__=one&%5F_proto__=two`,
+      });
+      assert.equal(duplicateDiscardedName.status, 400);
+      assert.deepEqual(await duplicateDiscardedName.json(), { error: 'invalid_request' });
+      const valuedScope = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: `${body}&scope=membership]=detail`,
+      });
+      assert.equal(valuedScope.status, 400, 'scope remains unsupported when its value contains a literal ]=');
+      assert.deepEqual(await valuedScope.json(), { error: 'invalid_request' });
       const response = await fetch(endpoint, { method: 'POST', body });
       assert.equal(response.status, 200);
       assertPrivateHeaders(response);
       assert.equal(typeof (await response.json()).access_token, 'string');
     });
-
     await t.test('truthful preauthorized metadata and actual external holder roundtrip', async () => {
       const offerUri = new URL(first.offer).searchParams.get('credential_offer_uri')!;
       const offerResponse = await fetch(offerUri.replace(configEnv.PUBLIC_URL, origin));

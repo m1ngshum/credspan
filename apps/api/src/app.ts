@@ -53,7 +53,27 @@ export async function createApplication(config: Config) {
     };
     next();
   });
-  server.use(express.json({ limit: '32kb' }), express.urlencoded({ extended: false, limit: '32kb' }));
+  server.use(express.json({ limit: '32kb' }), express.urlencoded({
+    extended: false,
+    limit: '32kb',
+    verify(_request, response, body, encoding) {
+      // Parse the token form before qs can reinterpret delimiters or discard names.
+      const form = new Map<string, string>();
+      const decode = (value: string) => {
+        const bytes = value.replace(/\+|%([\da-f]{2})/gi, (_match, hex: string | undefined) =>
+          hex ? String.fromCharCode(Number.parseInt(hex, 16)) : ' ');
+        return encoding === 'iso-8859-1' ? bytes : Buffer.from(bytes, 'latin1').toString('utf8');
+      };
+      for (const field of body.toString('latin1').split('&')) {
+        if (!field) continue;
+        const separator = field.indexOf('=');
+        const name = decode(separator === -1 ? field : field.slice(0, separator));
+        if (form.has(name)) return;
+        form.set(name, separator === -1 ? '' : decode(field.slice(separator + 1)));
+      }
+      (response as express.Response).locals.tokenForm = form;
+    },
+  }));
   server.use(((error, request, response, _next) => {
     // OpenID4VCI 1.0 §8.3.1.2 also covers malformed JSON rejected before the issuer route.
     const malformedCredentialJson = error?.type === 'entity.parse.failed' && request.method === 'POST' &&

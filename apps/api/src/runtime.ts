@@ -17,6 +17,12 @@ export const VCT = 'urn:credspan:sandbox-membership';
 export const IDENTITY_RECORD = 'credspan:identity:v1';
 const PROVISIONING_RECORD = 'credspan:identity-provisioning:v1';
 export const PREAUTHORIZED = 'urn:ietf:params:oauth:grant-type:pre-authorized_code';
+const unsupportedPreauthorizedParameters = [
+  'tx_code', 'user_pin',
+  'client_secret', 'client_assertion', 'client_assertion_type',
+  'scope', 'resource', 'authorization_details',
+  'code', 'redirect_uri', 'code_verifier', 'refresh_token', 'username', 'password', 'assertion',
+];
 export const DCQL = { credentials: [{ id: 'membership', format: 'dc+sd-jwt' as const, meta: { vct_values: [VCT] }, claims: [{ path: ['memberId'] }] }] };
 
 // RFC 6749 Appendix A.10 permits grant names and RFC 3986 URI references.
@@ -153,21 +159,22 @@ export async function createRuntime(app: Express, config: Config, maintenance?: 
   });
   app.post(issuerRoute(issuerConfig.accessTokenEndpointPath), (request, response, next) => {
     response.setHeader('Cache-Control', 'no-store');
-    const body = request.body;
-    if (!request.is('application/x-www-form-urlencoded') || !body || typeof body !== 'object' || Array.isArray(body) ||
-        Object.values(body).some(Array.isArray) ||
-        typeof body.grant_type !== 'string' || !validGrantType(body.grant_type) ||
-        (body.client_id !== undefined && (typeof body.client_id !== 'string' || body.client_id.length > 2048)) ||
+    const form: ReadonlyMap<string, string> | undefined = response.locals.tokenForm;
+    const grantType = form?.get('grant_type');
+    const clientId = form?.get('client_id');
+    if (!request.is('application/x-www-form-urlencoded') || !form || grantType === undefined || !validGrantType(grantType) ||
+        (clientId !== undefined && clientId.length > 2048) ||
         ['authorization', 'dpop', 'oauth-client-attestation', 'oauth-client-attestation-pop'].some(header => request.headers[header] !== undefined)) {
       response.status(400).json({ error: 'invalid_request' }); return;
     }
     // Classify unsupported grants before applying the pre-authorized parameter rules (RFC 6749 §5.2).
-    if (body.grant_type !== PREAUTHORIZED) { response.status(400).json({ error: 'unsupported_grant_type' }); return; }
-    const code = body['pre-authorized_code'];
-    if (Object.keys(body).some(key => !['grant_type', 'pre-authorized_code', 'client_id'].includes(key)) ||
-        typeof code !== 'string' || !code || code.length > 256) { response.status(400).json({ error: 'invalid_request' }); return; }
-    // RFC 6749 §3.2 treats parameters sent without a value as omitted.
-    if (body.client_id === '') delete body.client_id;
+    if (grantType !== PREAUTHORIZED) { response.status(400).json({ error: 'unsupported_grant_type' }); return; }
+    const code = form.get('pre-authorized_code');
+    // RFC 6749 §3.2 treats valueless parameters as omitted after duplicate detection.
+    if (unsupportedPreauthorizedParameters.some(key => (form.get(key) ?? '') !== '') ||
+        !code || code.length > 256) { response.status(400).json({ error: 'invalid_request' }); return; }
+    // Ignore unrecognized parameters (OpenID4VCI §6.1) and omit empty client_id (RFC 6749 §3.2).
+    request.body = { grant_type: PREAUTHORIZED, 'pre-authorized_code': code, ...(clientId && { client_id: clientId }) };
     next();
   });
   app.post(issuerRoute(issuerConfig.credentialEndpointPath), (request, response, next) => {
