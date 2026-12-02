@@ -1,5 +1,6 @@
 import 'reflect-metadata';
 import { randomUUID } from 'node:crypto';
+import { isIPv6 } from 'node:net';
 import { Agent, ConsoleLogger, LogLevel, DidsModule, KeyDidResolver, GenericRecord, InjectionSymbols, Kms, RecordDuplicateError, RecordNotFoundError, type StorageService, type AgentContext } from '@credo-ts/core';
 import { agentDependencies } from '@credo-ts/node';
 import { AskarModule } from '@credo-ts/askar';
@@ -17,6 +18,27 @@ export const IDENTITY_RECORD = 'credspan:identity:v1';
 const PROVISIONING_RECORD = 'credspan:identity-provisioning:v1';
 export const PREAUTHORIZED = 'urn:ietf:params:oauth:grant-type:pre-authorized_code';
 export const DCQL = { credentials: [{ id: 'membership', format: 'dc+sd-jwt' as const, meta: { vct_values: [VCT] }, claims: [{ path: ['memberId'] }] }] };
+
+// RFC 6749 Appendix A.10 permits grant names and RFC 3986 URI references.
+const uriUnescapedChar = "[A-Za-z0-9._~!$&'()*+,;=-]";
+const uriComponentChar = `${uriUnescapedChar}|%[0-9A-Fa-f]{2}`;
+const grantUri = new RegExp(
+  // Without a scheme, the first path segment cannot contain a colon.
+  `^(?:[A-Za-z][A-Za-z0-9+.-]*:|(?![^/?#]*:))` +
+  String.raw`(?://(?:(?:${uriComponentChar}|:)*@)?(?:\[([^\]]+)\]|(?:${uriComponentChar})*)(?::[0-9]*)?(?=[/?#]|$)|(?!//))` +
+  String.raw`(?:${uriComponentChar}|[:@/])*(?:\?(?:${uriComponentChar}|[:@/?])*)?(?:#(?:${uriComponentChar}|[:@/?])*)?$`,
+);
+const ipvFuture = new RegExp(`^[vV][0-9A-Fa-f]+\\.(?:${uriUnescapedChar}|:)+$`);
+
+function validGrantType(value: string) {
+  if (/^[A-Za-z0-9._-]+$/.test(value)) return true;
+  if (!value) return false;
+  const match = grantUri.exec(value);
+  if (!match) return false;
+  const ipLiteral = match[1];
+  return ipLiteral === undefined ||
+    (/^[0-9A-Fa-f:.]+$/.test(ipLiteral) && isIPv6(ipLiteral)) || ipvFuture.test(ipLiteral);
+}
 
 function protocolError(description: string) {
   return new Oauth2ServerErrorResponseError({ error: 'invalid_request', error_description: description });
@@ -134,7 +156,7 @@ export async function createRuntime(app: Express, config: Config, maintenance?: 
     const body = request.body;
     if (!request.is('application/x-www-form-urlencoded') || !body || typeof body !== 'object' || Array.isArray(body) ||
         Object.values(body).some(Array.isArray) ||
-        typeof body.grant_type !== 'string' || !body.grant_type ||
+        typeof body.grant_type !== 'string' || !validGrantType(body.grant_type) ||
         (body.client_id !== undefined && (typeof body.client_id !== 'string' || !body.client_id || body.client_id.length > 2048)) ||
         ['authorization', 'dpop', 'oauth-client-attestation', 'oauth-client-attestation-pop'].some(header => request.headers[header] !== undefined)) {
       response.status(400).json({ error: 'invalid_request' }); return;

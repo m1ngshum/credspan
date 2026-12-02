@@ -172,6 +172,8 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
       for (const [form, error] of [
         [{ grant_type: 'refresh_token', refresh_token: 'unused-refresh-value' }, 'unsupported_grant_type'],
         [{ grant_type: 'authorization_code', code: 'unused-code-value', redirect_uri: 'https://wallet.example/callback' }, 'unsupported_grant_type'],
+        [{ grant_type: 'urn:example:extension-grant' }, 'unsupported_grant_type'],
+        ['grant_type=refresh+token&refresh_token=unused', 'invalid_request'],
         ['grant_type=refresh_token&refresh_token=one&refresh_token=two', 'invalid_request'],
         ['grant_type=refresh_token&grant_type=authorization_code', 'invalid_request'],
         [{ grant_type: PREAUTHORIZED, 'pre-authorized_code': 'unused-code-value', tx_code: '1234' }, 'invalid_request'],
