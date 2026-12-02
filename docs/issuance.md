@@ -20,7 +20,7 @@ Use the advertised `nonce_endpoint` with `POST` to obtain `c_nonce` for the JWT 
 
 The credential proof uses `typ: openid4vci-proof+jwt`, `alg: ES256` and an embedded public P-256 JWK. The issuer accepts `iat` up to 60 seconds old and up to 5 seconds ahead of the server clock. The protected header supports only `typ`, `alg` and `jwk`. Credo verifies the signature, audience and signed nonce after the issuer claims the attempt.
 
-An invalid proof or missing nonce returns `invalid_proof`. A rejected nonce value returns `invalid_nonce`. Both consume the credential attempt. Create a fresh offer after either response. [OpenID4VCI 1.0 §8.3.1](https://openid.net/specs/openid-4-verifiable-credential-issuance-1_0.html#section-8.3.1)
+Omitting `proofs` from an otherwise valid membership request returns `invalid_proof` before the issuer claims the attempt. The wallet can submit a proof with the same token. An invalid proof JWT or missing nonce returns `invalid_proof` after the claim. A rejected nonce value returns `invalid_nonce` after the claim. Create a fresh offer after a post-claim failure. [OpenID4VCI 1.0 §8.3.1.2](https://openid.net/specs/openid-4-verifiable-credential-issuance-1_0.html#section-8.3.1.2)
 
 Send token requests as `application/x-www-form-urlencoded`. The token endpoint reports malformed input as `invalid_request`, other grant types as `unsupported_grant_type` and an invalid preauthorized grant as `invalid_grant`. The deployment recovery test uses this encoding both when redeeming a grant and when checking that the retired issuer rejects it. [Deployment recovery test](../ops/deployment.test.mjs)
 

@@ -146,7 +146,10 @@ export async function createRuntime(app: Express, config: Config, maintenance?: 
   });
   app.post(issuerRoute(issuerConfig.credentialEndpointPath), (request, response, next) => {
     const body = request.body;
-    if (!body || typeof body !== 'object' || Object.keys(body).some(key => !['credential_configuration_id', 'proofs'].includes(key)) || body.credential_configuration_id !== 'membership' || !body.proofs || Object.keys(body.proofs).length !== 1 || !Array.isArray(body.proofs.jwt) || body.proofs.jwt.length !== 1 || typeof body.proofs.jwt[0] !== 'string') { response.status(400).json({ error: 'invalid_credential_request' }); return; }
+    if (!body || typeof body !== 'object' || Object.keys(body).some(key => !['credential_configuration_id', 'proofs'].includes(key)) || body.credential_configuration_id !== 'membership') { response.status(400).json({ error: 'invalid_credential_request' }); return; }
+    // OpenID4VCI 1.0 §8.3.1.2 gives an omitted mandatory proof its own error.
+    if (body.proofs === undefined) { response.status(400).json({ error: 'invalid_proof' }); return; }
+    if (!body.proofs || Object.keys(body.proofs).length !== 1 || !Array.isArray(body.proofs.jwt) || body.proofs.jwt.length !== 1 || typeof body.proofs.jwt[0] !== 'string') { response.status(400).json({ error: 'invalid_credential_request' }); return; }
     const status = response.status.bind(response);
     response.status = code => {
       // Credo 0.7.5 sets the challenge before sending 403. RFC 6750 §3.1 uses 401 for invalid tokens.
