@@ -392,6 +392,10 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
       assert.equal(invalidToken.status, 401);
       assert.match(invalidToken.headers.get('www-authenticate') ?? '', /^Bearer error="invalid_token"(?:,|$)/);
       assertPrivateHeaders(invalidToken);
+      const missingProof = await credential(issuer, tokenResponse.access_token, { credential_configuration_id: 'membership' });
+      assert.equal(missingProof.status, 400);
+      assertPrivateHeaders(missingProof);
+      assert.deepEqual(await missingProof.json(), { error: 'invalid_proof' });
       assert.equal((await credential(issuer, tokenResponse.access_token, { ...body, credentialId: 'forged' })).status, 400);
       assert.equal((await credential(issuer, tokenResponse.access_token, { credential_configuration_id: 'membership', proofs: { jwt: [body.proofs.jwt[0], body.proofs.jwt[0]] } })).status, 400);
       for (const suffix of ['CREDENTIAL', 'credential/', 'CrEdEnTiAl/']) assert.equal((await fetch(`${issuer}/${suffix}`.replace(configEnv.PUBLIC_URL, origin), { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${tokenResponse.access_token}` }, body: JSON.stringify({ ...body, credentialId: 'forged' }) })).status, 400);
