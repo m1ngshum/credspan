@@ -181,11 +181,13 @@ export async function createRuntime(app: Express, config: Config, maintenance?: 
     // OpenID4VCI 1.0 §8.2 requires JSON for unencrypted credential requests.
     if (!request.is('application/json')) { response.status(400).json({ error: 'invalid_credential_request' }); return; }
     const body = request.body;
-    if (!body || typeof body !== 'object' || Object.keys(body).some(key => !['credential_configuration_id', 'proofs'].includes(key)) || typeof body.credential_configuration_id !== 'string' || !body.credential_configuration_id) { response.status(400).json({ error: 'invalid_credential_request' }); return; }
+    if (!body || typeof body !== 'object' || Object.hasOwn(body, 'credential_identifier') || Object.hasOwn(body, 'credential_response_encryption') || typeof body.credential_configuration_id !== 'string' || !body.credential_configuration_id) { response.status(400).json({ error: 'invalid_credential_request' }); return; }
     if (body.credential_configuration_id !== 'membership') { response.status(400).json({ error: 'unknown_credential_configuration' }); return; }
     // OpenID4VCI 1.0 §8.3.1.2 gives an omitted mandatory proof its own error.
     if (body.proofs === undefined) { response.status(400).json({ error: 'invalid_proof' }); return; }
     if (!body.proofs || Object.keys(body.proofs).length !== 1 || !Array.isArray(body.proofs.jwt) || body.proofs.jwt.length !== 1 || typeof body.proofs.jwt[0] !== 'string') { response.status(400).json({ error: 'invalid_credential_request' }); return; }
+    // Ignore unrecognized top-level parameters as required by OpenID4VCI 1.0 §8.2.
+    request.body = { credential_configuration_id: body.credential_configuration_id, proofs: body.proofs };
     const authorizationCount = request.rawHeaders.filter((name, index) => index % 2 === 0 && name.toLowerCase() === 'authorization').length;
     if (authorizationCount > 1) { response.status(400).json({ error: 'invalid_request' }); return; }
     // RFC 6750 §2.1 permits multiple spaces. OAuth2 0.6.0 splits on a single space.
