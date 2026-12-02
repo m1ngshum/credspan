@@ -17,6 +17,12 @@ export const VCT = 'urn:credspan:sandbox-membership';
 export const IDENTITY_RECORD = 'credspan:identity:v1';
 const PROVISIONING_RECORD = 'credspan:identity-provisioning:v1';
 export const PREAUTHORIZED = 'urn:ietf:params:oauth:grant-type:pre-authorized_code';
+const unsupportedPreauthorizedParameters = [
+  'tx_code', 'user_pin',
+  'client_secret', 'client_assertion', 'client_assertion_type',
+  'scope', 'resource', 'authorization_details',
+  'code', 'redirect_uri', 'code_verifier', 'refresh_token', 'username', 'password', 'assertion',
+];
 export const DCQL = { credentials: [{ id: 'membership', format: 'dc+sd-jwt' as const, meta: { vct_values: [VCT] }, claims: [{ path: ['memberId'] }] }] };
 
 // RFC 6749 Appendix A.10 permits grant names and RFC 3986 URI references.
@@ -164,10 +170,10 @@ export async function createRuntime(app: Express, config: Config, maintenance?: 
     // Classify unsupported grants before applying the pre-authorized parameter rules (RFC 6749 §5.2).
     if (body.grant_type !== PREAUTHORIZED) { response.status(400).json({ error: 'unsupported_grant_type' }); return; }
     const code = body['pre-authorized_code'];
-    if (Object.keys(body).some(key => !['grant_type', 'pre-authorized_code', 'client_id'].includes(key)) ||
+    if (unsupportedPreauthorizedParameters.some(key => Object.hasOwn(body, key)) ||
         typeof code !== 'string' || !code || code.length > 256) { response.status(400).json({ error: 'invalid_request' }); return; }
-    // RFC 6749 §3.2 treats parameters sent without a value as omitted.
-    if (body.client_id === '') delete body.client_id;
+    // Ignore unrecognized parameters (OpenID4VCI §6.1) and omit empty client_id (RFC 6749 §3.2).
+    request.body = { grant_type: PREAUTHORIZED, 'pre-authorized_code': code, ...(body.client_id && { client_id: body.client_id }) };
     next();
   });
   app.post(issuerRoute(issuerConfig.credentialEndpointPath), (request, response, next) => {

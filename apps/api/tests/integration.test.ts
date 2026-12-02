@@ -221,6 +221,26 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
       assert.equal(typeof (await response.json()).access_token, 'string');
     });
 
+    await t.test('token endpoint ignores an unrecognized request parameter', async () => {
+      const flow = await create();
+      const offerUrl = new URL(flow.offer).searchParams.get('credential_offer_uri')!;
+      const offer = await (await fetch(origin + new URL(offerUrl).pathname)).json();
+      const endpoint = origin + new URL(offer.credential_issuer).pathname + '/token';
+      const body = new URLSearchParams({
+        grant_type: PREAUTHORIZED,
+        'pre-authorized_code': offer.grants[PREAUTHORIZED]['pre-authorized_code'],
+        wallet_extension: 'example',
+      });
+      const duplicate = new URLSearchParams(body);
+      duplicate.append('wallet_extension', 'another-value');
+      const rejected = await fetch(endpoint, { method: 'POST', body: duplicate });
+      assert.equal(rejected.status, 400);
+      assert.deepEqual(await rejected.json(), { error: 'invalid_request' });
+      const response = await fetch(endpoint, { method: 'POST', body });
+      assert.equal(response.status, 200);
+      assertPrivateHeaders(response);
+      assert.equal(typeof (await response.json()).access_token, 'string');
+    });
     await t.test('truthful preauthorized metadata and actual external holder roundtrip', async () => {
       const offerUri = new URL(first.offer).searchParams.get('credential_offer_uri')!;
       const offerResponse = await fetch(offerUri.replace(configEnv.PUBLIC_URL, origin));
