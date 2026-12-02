@@ -59,6 +59,16 @@ test('status policy rejects stale, future, missing-expiry, malformed and imperso
   assert.throws(() => validateStatusToken(token(payload, { alg: 'EdDSA', typ: 'statuslist+jwt', kid: 'did:key:attacker#key' }), uri, did, kid, now));
 });
 
+test('membership header policy checks the issuer and holder protected headers', async () => {
+  const { validateMembershipPresentationHeaders } = await import('../src/verification.js');
+  const header = { alg: 'EdDSA', typ: 'dc+sd-jwt' };
+  const kbJwt = { header: { alg: 'ES256', typ: 'kb+jwt' }, payload: {} };
+  validateMembershipPresentationHeaders({ header, kbJwt });
+  const criticalParameter = { crit: [] };
+  assert.throws(() => validateMembershipPresentationHeaders({ header: { ...header, ...criticalParameter }, kbJwt }), /Unsupported critical JOSE header/);
+  assert.throws(() => validateMembershipPresentationHeaders({ header, kbJwt: { ...kbJwt, header: { ...kbJwt.header, ...criticalParameter } } }), /Unsupported critical JOSE header/);
+});
+
 test('holder proof issuance time is bounded by the original presentation window', async () => {
   const { validatePresentationProofTime } = await import('../src/verification.js');
   const firstSecond = 2_000_000_000;

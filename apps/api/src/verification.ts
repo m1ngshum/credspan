@@ -1,5 +1,5 @@
 import { randomInt } from 'node:crypto';
-import { Agent, GenericRecord, InjectionSymbols, RecordDuplicateError, RecordNotFoundError, type StorageService } from '@credo-ts/core';
+import { Agent, GenericRecord, InjectionSymbols, RecordDuplicateError, RecordNotFoundError, type SdJwtVc, type StorageService } from '@credo-ts/core';
 import type { OpenId4VcVerificationSessionRecord } from '@credo-ts/openid4vc';
 
 export const STATUS_LENGTH = 1024;
@@ -13,6 +13,11 @@ export const credentialRecordId = (id: string) => `credspan:credential:${id}`;
 const receiptId = (id: string) => `credspan:verification-receipt:${id}`;
 
 type PresentationSession = Pick<OpenId4VcVerificationSessionRecord, 'id' | 'createdAt' | 'expiresAt'>;
+
+export function validateMembershipPresentationHeaders({ header, kbJwt }: Pick<SdJwtVc, 'header' | 'kbJwt'>) {
+  // RFC 7515 §4.1.11: the membership profile implements no critical JOSE extensions.
+  if (Object.hasOwn(header, 'crit') || (kbJwt && Object.hasOwn(kbJwt.header, 'crit'))) throw Error('Unsupported critical JOSE header in membership presentation');
+}
 
 export function validatePresentationProofTime(issuedAt: unknown, sessionCreatedAt: number, verifiedAt: number) {
   // RFC 9901 §7.3. Allow whole-second wallet timestamps in the request's creation second.
@@ -80,6 +85,7 @@ export function createVerificationPolicy(agent: Agent, publicUrl: string, did: s
   }
   async function verify(compact: string, audience: string, nonce: string) {
     const decoded = agent.sdJwtVc.fromCompact(compact);
+    validateMembershipPresentationHeaders(decoded);
     const payload = decoded.prettyClaims;
     const signed = jwtPart(compact.split('~')[0], 1);
     if (JSON.stringify(signed.status) !== JSON.stringify(payload.status) || signed.status === undefined || signed.jti !== payload.jti || signed.exp !== payload.exp || signed.vct !== payload.vct || signed.cnf?.jwk?.kty !== 'EC' || signed.cnf?.jwk?.crv !== 'P-256') throw Error('Required claims must be signed and nonselective with P-256 holder binding');

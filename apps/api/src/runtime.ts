@@ -4,10 +4,10 @@ import { Agent, ConsoleLogger, LogLevel, DidsModule, KeyDidResolver, GenericReco
 import { agentDependencies } from '@credo-ts/node';
 import { AskarModule } from '@credo-ts/askar';
 import { NativeAskar } from '@openwallet-foundation/askar-nodejs';
-import { OpenId4VcModule, OpenId4VcIssuerService, OpenId4VpVerifierService, OpenId4VcVerificationSessionState } from '@credo-ts/openid4vc';
+import { OpenId4VcModule, OpenId4VcIssuerService, OpenId4VpVerifierService, OpenId4VcVerificationSessionState, type OpenId4VcVerificationTypes } from '@credo-ts/openid4vc';
 import { Oauth2ServerErrorResponseError } from '@openid4vc/oauth2';
 import type { Express } from 'express';
-import { createVerificationPolicy, credentialRecordId, MEMBERSHIP_HOLDER_ALGORITHM, validateStatusToken, type VerificationPolicy } from './verification.js';
+import { createVerificationPolicy, credentialRecordId, MEMBERSHIP_HOLDER_ALGORITHM, validateMembershipPresentationHeaders, validateStatusToken, type VerificationPolicy } from './verification.js';
 import { createFence, assertMaintenanceLock } from './control.js';
 import type { Config } from './config.js';
 import { CREDENTIAL_LIFETIME_SECONDS, validateMembership, membershipMetadata, installIssuanceBoundaries, issuanceClaimId } from './issuance.js';
@@ -213,7 +213,13 @@ export async function createRuntime(app: Express, config: Config, maintenance?: 
     activeIssuerId = issuerId; activeVerifierId = verifierId; activeCohort = identity.cohortId as string;
     policy = createVerificationPolicy(agent, config.publicUrl, did, kid, config.trustedIssuers, activeCohort);
     const verificationPolicy = policy;
-    agent.config.setTrustedIssuersForVerification(async () => ({ trustedIssuers: verificationPolicy.trustedIssuers() }));
+    agent.config.setTrustedIssuersForVerification(async (_context, { verification }: { verification: OpenId4VcVerificationTypes }) => {
+      if (verification.type === 'openId4VpCredential') {
+        const { credential } = verification;
+        if ('claimFormat' in credential && credential.claimFormat === 'dc+sd-jwt') validateMembershipPresentationHeaders(credential);
+      }
+      return { trustedIssuers: verificationPolicy.trustedIssuers() };
+    });
     const originalVerify = verificationService.verifyAuthorizationResponse.bind(verificationService);
     verificationService.verifyAuthorizationResponse = async (context, options) => { fence.assert(); if (options.verificationSession.verifierId !== verifierId) throw protocolError('Retired verifier'); const result = await originalVerify(context, options); fence.assert(); return result; };
     const updateVerification = verificationService.updateState.bind(verificationService);
