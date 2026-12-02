@@ -54,7 +54,14 @@ export async function createApplication(config: Config) {
     next();
   });
   server.use(express.json({ limit: '32kb' }), express.urlencoded({ extended: false, limit: '32kb' }));
-  server.use(((error, _request, response, _next) => { response.status(error?.type === 'entity.too.large' ? 413 : 400).json({ error: 'invalid_body' }); }) as import('express').ErrorRequestHandler);
+  server.use(((error, request, response, _next) => {
+    // OpenID4VCI 1.0 §8.3.1.2 also covers malformed JSON rejected before the issuer route.
+    const malformedCredentialJson = error?.type === 'entity.parse.failed' && request.method === 'POST' &&
+      /^\/issuer\/[^/]+\/credential\/?$/i.test(request.path) && request.is('application/json');
+    response.status(error?.type === 'entity.too.large' ? 413 : 400).json({
+      error: malformedCredentialJson ? 'invalid_credential_request' : 'invalid_body',
+    });
+  }) as import('express').ErrorRequestHandler);
   server.use('/api', (request, response, next) => {
     const authorizationCount = request.rawHeaders.filter((_value, index) => index % 2 === 0 && request.rawHeaders[index].toLowerCase() === 'authorization').length;
     const bearer = request.headers.authorization?.match(/^Bearer +([^ ]+)$/i);

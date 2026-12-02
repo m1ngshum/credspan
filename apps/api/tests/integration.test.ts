@@ -202,7 +202,7 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
         ['/API/roundtrips/', {}, 401, 'unauthorized'],
         [offer.pathname, { headers: { origin: 'https://invalid.example' } }, 403, 'invalid_origin'],
         [`${issuerPath}/ToKeN/`, invalidJson, 400, 'invalid_body'],
-        [`${issuerPath}/CrEdEnTiAl/`, invalidJson, 400, 'invalid_body'],
+        [`${issuerPath}/CrEdEnTiAl/`, invalidJson, 400, 'invalid_credential_request'],
         [callback.pathname + callback.search, invalidJson, 400, 'invalid_body'],
       ] as const) {
         const response = await fetch(origin + path, init);
@@ -387,6 +387,12 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
       responses.forEach(assertPrivateHeaders);
       const tokenResponse = await responses.find(response => response.ok)!.json();
       assert.equal((await info(issued.id)).state, 'AccessTokenCreated');
+      const malformedJson = await fetch(`${origin}${issuerPath}/credential`, {
+        method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${tokenResponse.access_token}` }, body: '{',
+      });
+      assert.equal(malformedJson.status, 400);
+      assertPrivateHeaders(malformedJson);
+      assert.deepEqual(await malformedJson.json(), { error: 'invalid_credential_request' });
       const body = { credential_configuration_id: 'membership', proofs: { jwt: [proof(issuer, await getNonce())] } };
       const unknownConfiguration = await credential(issuer, tokenResponse.access_token, { ...body, credential_configuration_id: 'other-membership' });
       assert.equal(unknownConfiguration.status, 400);
