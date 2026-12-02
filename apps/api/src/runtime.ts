@@ -147,6 +147,12 @@ export async function createRuntime(app: Express, config: Config, maintenance?: 
   app.post(issuerRoute(issuerConfig.credentialEndpointPath), (request, response, next) => {
     const body = request.body;
     if (!body || typeof body !== 'object' || Object.keys(body).some(key => !['credential_configuration_id', 'proofs'].includes(key)) || body.credential_configuration_id !== 'membership' || !body.proofs || Object.keys(body.proofs).length !== 1 || !Array.isArray(body.proofs.jwt) || body.proofs.jwt.length !== 1 || typeof body.proofs.jwt[0] !== 'string') { response.status(400).json({ error: 'invalid_credential_request' }); return; }
+    const status = response.status.bind(response);
+    response.status = code => {
+      // Credo 0.7.5 sets the challenge before sending 403. RFC 6750 §3.1 uses 401 for invalid tokens.
+      const challenge = response.get('WWW-Authenticate');
+      return status(code === 403 && challenge?.startsWith('Bearer error="invalid_token"') ? 401 : code);
+    };
     next();
   });
   try {
