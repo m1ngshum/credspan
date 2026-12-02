@@ -7,7 +7,7 @@ import { NativeAskar } from '@openwallet-foundation/askar-nodejs';
 import { OpenId4VcModule, OpenId4VcIssuerService, OpenId4VpVerifierService, OpenId4VcVerificationSessionState } from '@credo-ts/openid4vc';
 import { Oauth2ServerErrorResponseError } from '@openid4vc/oauth2';
 import type { Express } from 'express';
-import { createVerificationPolicy, credentialRecordId, validateStatusToken, type VerificationPolicy } from './verification.js';
+import { createVerificationPolicy, credentialRecordId, MEMBERSHIP_HOLDER_ALGORITHM, validateStatusToken, type VerificationPolicy } from './verification.js';
 import { createFence, assertMaintenanceLock } from './control.js';
 import type { Config } from './config.js';
 import { CREDENTIAL_LIFETIME_SECONDS, validateMembership, membershipMetadata, installIssuanceBoundaries, issuanceClaimId } from './issuance.js';
@@ -33,6 +33,19 @@ export async function claimVerification(context: AgentContext, verifierId: strin
   }
 }
 
+function installMembershipPresentationMetadata(service: OpenId4VpVerifierService) {
+  // Credo 0.7.5 has no public override for its KMS-wide algorithm advertisement.
+  const getClientMetadata = service['getClientMetadata'].bind(service);
+  service['getClientMetadata'] = async (context: AgentContext, options: { version: string }) => {
+    const metadata: { vp_formats_supported?: Record<string, unknown> } = await getClientMetadata(context, options);
+    const formats = metadata.vp_formats_supported;
+    if (options.version === 'v1' && formats?.['dc+sd-jwt']) {
+      // Omit the optional issuer list in OpenID4VP B.3.4 while issuer JWTs use legacy EdDSA.
+      formats['dc+sd-jwt'] = { 'kb-jwt_alg_values': [MEMBERSHIP_HOLDER_ALGORITHM] };
+    }
+    return metadata;
+  };
+}
 export function installVerificationBoundary(service: OpenId4VpVerifierService) {
   const update = service.updateState.bind(service);
   service.updateState = async (...args) => {
@@ -141,7 +154,9 @@ export async function createRuntime(app: Express, config: Config, maintenance?: 
   else await agent.modules.askar.openStore();
   await agent.initialize();
     installPreauthorizedMetadata(agent.dependencyManager.resolve(OpenId4VcIssuerService));
-    installVerificationBoundary(agent.dependencyManager.resolve(OpenId4VpVerifierService));
+    const verificationService = agent.dependencyManager.resolve(OpenId4VpVerifierService);
+    installMembershipPresentationMetadata(verificationService);
+    installVerificationBoundary(verificationService);
     let record = await agent.genericRecords.findById(IDENTITY_RECORD);
     if (maintenance?.operation === 'provision' && record) throw Error('Identity already exists');
     if (maintenance && maintenance.operation !== 'provision') {
@@ -190,7 +205,6 @@ export async function createRuntime(app: Express, config: Config, maintenance?: 
     policy = createVerificationPolicy(agent, config.publicUrl, did, kid, config.trustedIssuers, activeCohort);
     const verificationPolicy = policy;
     agent.config.setTrustedIssuersForVerification(async () => ({ trustedIssuers: verificationPolicy.trustedIssuers() }));
-    const verificationService = agent.dependencyManager.resolve(OpenId4VpVerifierService);
     const originalVerify = verificationService.verifyAuthorizationResponse.bind(verificationService);
     verificationService.verifyAuthorizationResponse = async (context, options) => { fence.assert(); if (options.verificationSession.verifierId !== verifierId) throw protocolError('Retired verifier'); const result = await originalVerify(context, options); fence.assert(); return result; };
     const updateVerification = verificationService.updateState.bind(verificationService);

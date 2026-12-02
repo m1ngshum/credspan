@@ -166,8 +166,14 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
       assert.equal(response.status, 200);
       assertPrivateHeaders(response);
       const jwt = await response.text();
-      return decodeJwt(jwt) as { nonce: string; state: string; client_id: string; response_uri: string; client_metadata: { jwks: { keys: JWK[] } } };
+      return decodeJwt(jwt) as { nonce: string; state: string; client_id: string; response_uri: string; client_metadata: { jwks: { keys: JWK[] }; vp_formats_supported?: unknown } };
     }
+    await t.test('signed membership requests advertise the supported holder proof algorithm', async () => {
+      const request = await requestData(await create());
+      assert.deepEqual(request.client_metadata.vp_formats_supported, {
+        'dc+sd-jwt': { 'kb-jwt_alg_values': ['ES256'] },
+      });
+    });
     async function envelope(request: Awaited<ReturnType<typeof requestData>>, payload: Record<string, unknown>) {
       const jwk = request.client_metadata.jwks.keys[0];
       return new CompactEncrypt(Buffer.from(JSON.stringify(payload))).setProtectedHeader({ alg: 'ECDH-ES', enc: 'A256GCM', kid: jwk.kid, apv: Buffer.from(request.nonce).toString('base64url') }).encrypt(await importJWK(jwk, 'ECDH-ES'));

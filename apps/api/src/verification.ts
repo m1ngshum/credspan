@@ -6,6 +6,7 @@ export const STATUS_LENGTH = 1024;
 export const STATUS_TTL = 30;
 export const VCT = 'urn:credspan:sandbox-membership';
 export const STATUS_PATH = '/status-lists/membership';
+export const MEMBERSHIP_HOLDER_ALGORITHM = 'ES256';
 const allocationId = (cohort: string, index: number) => `credspan:status-index:${cohort}:${index}`;
 const revocationId = (cohort: string, index: number) => `credspan:revocation:${cohort}:${index}`;
 export const credentialRecordId = (id: string) => `credspan:credential:${id}`;
@@ -84,7 +85,7 @@ export function createVerificationPolicy(agent: Agent, publicUrl: string, did: s
     if (JSON.stringify(signed.status) !== JSON.stringify(payload.status) || signed.status === undefined || signed.jti !== payload.jti || signed.exp !== payload.exp || signed.vct !== payload.vct || signed.cnf?.jwk?.kty !== 'EC' || signed.cnf?.jwk?.crv !== 'P-256') throw Error('Required claims must be signed and nonselective with P-256 holder binding');
     const status = payload.status as { status_list?: { uri?: unknown; idx?: unknown } } | undefined;
     const index = status?.status_list?.idx;
-    if (decoded.header.typ !== 'dc+sd-jwt' || decoded.header.alg !== 'EdDSA' || payload.vct !== VCT || payload.iss !== did || ![kid, '#' + kid.split('#')[1]].includes(String(decoded.header.kid)) || !trusted.includes(String(payload.iss)) || typeof payload.jti !== 'string' || !/^urn:uuid:[a-f0-9-]{36}$/.test(payload.jti) || !Number.isInteger(payload.exp) || Number(payload.exp) <= Math.floor(Date.now() / 1000) || typeof payload.memberId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(payload.memberId) || decoded.kbJwt?.header.alg !== 'ES256' || decoded.kbJwt.header.typ !== 'kb+jwt' || status?.status_list?.uri !== uri || !Number.isInteger(index) || Number(index) < 0 || Number(index) >= STATUS_LENGTH) throw Error('Credential violates membership profile');
+    if (decoded.header.typ !== 'dc+sd-jwt' || decoded.header.alg !== 'EdDSA' || payload.vct !== VCT || payload.iss !== did || ![kid, '#' + kid.split('#')[1]].includes(String(decoded.header.kid)) || !trusted.includes(String(payload.iss)) || typeof payload.jti !== 'string' || !/^urn:uuid:[a-f0-9-]{36}$/.test(payload.jti) || !Number.isInteger(payload.exp) || Number(payload.exp) <= Math.floor(Date.now() / 1000) || typeof payload.memberId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(payload.memberId) || decoded.kbJwt?.header.alg !== MEMBERSHIP_HOLDER_ALGORITHM || decoded.kbJwt.header.typ !== 'kb+jwt' || status?.status_list?.uri !== uri || !Number.isInteger(index) || Number(index) < 0 || Number(index) >= STATUS_LENGTH) throw Error('Credential violates membership profile');
     const allocation = await agent.genericRecords.findById(allocationId(cohort, Number(index)));
     if (allocation?.content.credentialId !== payload.jti || await agent.genericRecords.findById(revocationId(cohort, Number(index)))) throw Error('Credential revoked or allocation unknown');
     const result = await agent.sdJwtVc.verify({ compactSdJwtVc: compact, keyBinding: { audience, nonce }, trustedIssuers: trustedIssuers(), requiredClaimKeys: ['memberId', 'status', 'jti', 'exp', 'vct'] });
