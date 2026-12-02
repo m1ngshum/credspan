@@ -133,15 +133,17 @@ export async function createRuntime(app: Express, config: Config, maintenance?: 
     response.setHeader('Cache-Control', 'no-store');
     const body = request.body;
     if (!request.is('application/x-www-form-urlencoded') || !body || typeof body !== 'object' || Array.isArray(body) ||
-        Object.keys(body).some(key => !['grant_type', 'pre-authorized_code', 'client_id'].includes(key)) ||
+        Object.values(body).some(Array.isArray) ||
         typeof body.grant_type !== 'string' || !body.grant_type ||
         (body.client_id !== undefined && (typeof body.client_id !== 'string' || !body.client_id || body.client_id.length > 2048)) ||
         ['authorization', 'dpop', 'oauth-client-attestation', 'oauth-client-attestation-pop'].some(header => request.headers[header] !== undefined)) {
       response.status(400).json({ error: 'invalid_request' }); return;
     }
+    // Classify unsupported grants before applying the pre-authorized parameter rules (RFC 6749 §5.2).
     if (body.grant_type !== PREAUTHORIZED) { response.status(400).json({ error: 'unsupported_grant_type' }); return; }
     const code = body['pre-authorized_code'];
-    if (typeof code !== 'string' || !code || code.length > 256) { response.status(400).json({ error: 'invalid_request' }); return; }
+    if (Object.keys(body).some(key => !['grant_type', 'pre-authorized_code', 'client_id'].includes(key)) ||
+        typeof code !== 'string' || !code || code.length > 256) { response.status(400).json({ error: 'invalid_request' }); return; }
     next();
   });
   app.post(issuerRoute(issuerConfig.credentialEndpointPath), (request, response, next) => {
