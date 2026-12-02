@@ -170,7 +170,8 @@ export async function createRuntime(app: Express, config: Config, maintenance?: 
     // Classify unsupported grants before applying the pre-authorized parameter rules (RFC 6749 §5.2).
     if (body.grant_type !== PREAUTHORIZED) { response.status(400).json({ error: 'unsupported_grant_type' }); return; }
     const code = body['pre-authorized_code'];
-    if (unsupportedPreauthorizedParameters.some(key => Object.hasOwn(body, key)) ||
+    // RFC 6749 §3.2 treats valueless parameters as omitted after duplicate detection.
+    if (unsupportedPreauthorizedParameters.some(key => Object.hasOwn(body, key) && body[key] !== '') ||
         typeof code !== 'string' || !code || code.length > 256) { response.status(400).json({ error: 'invalid_request' }); return; }
     // Ignore unrecognized parameters (OpenID4VCI §6.1) and omit empty client_id (RFC 6749 §3.2).
     request.body = { grant_type: PREAUTHORIZED, 'pre-authorized_code': code, ...(body.client_id && { client_id: body.client_id }) };
