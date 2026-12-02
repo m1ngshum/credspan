@@ -125,6 +125,19 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
       assertPrivateHeaders(json);
       assert.deepEqual(await json.json(), { error: 'invalid_proof' });
     });
+    await t.test('credential endpoint ignores unrecognized request members', async () => {
+      const path = `/issuer/${application!.runtime.identity.issuerId}/credential`;
+      const body = { credential_configuration_id: 'membership', wallet_extension: { version: 1 } };
+      const headers = { 'content-type': 'application/json' };
+      const response = await post(path, body, headers);
+      assert.equal(response.status, 400);
+      assert.deepEqual(await response.json(), { error: 'invalid_proof' });
+      for (const parameter of ['credential_identifier', 'credential_response_encryption']) {
+        const unsupported = await post(path, { ...body, [parameter]: 'unsupported' }, headers);
+        assert.equal(unsupported.status, 400);
+        assert.deepEqual(await unsupported.json(), { error: 'invalid_credential_request' });
+      }
+    });
     await t.test('credential endpoint accepts case-insensitive Bearer with one or more spaces', async credentialTest => {
       const { publicKey, privateKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
       const jwk = publicKey.export({ format: 'jwk' });
@@ -171,7 +184,9 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
             assert.deepEqual(JSON.parse(Buffer.concat(chunks).toString()), { error: 'invalid_request' });
           });
         }
-        const response = await post(path, body, { 'content-type': 'application/json', authorization: prefix + access_token });
+        const response = await post(path, { ...body, wallet_extension: { version: 1 } }, {
+          'content-type': 'application/json', authorization: prefix + access_token,
+        });
         assert.equal(response.status, 200, JSON.stringify(prefix));
         assertPrivateHeaders(response);
         assert.equal((await response.json()).credentials.length, 1);
