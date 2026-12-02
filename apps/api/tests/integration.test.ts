@@ -388,6 +388,15 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
       const tokenResponse = await responses.find(response => response.ok)!.json();
       assert.equal((await info(issued.id)).state, 'AccessTokenCreated');
       const body = { credential_configuration_id: 'membership', proofs: { jwt: [proof(issuer, await getNonce())] } };
+      const unknownConfiguration = await credential(issuer, tokenResponse.access_token, { ...body, credential_configuration_id: 'other-membership' });
+      assert.equal(unknownConfiguration.status, 400);
+      assertPrivateHeaders(unknownConfiguration);
+      assert.deepEqual(await unknownConfiguration.json(), { error: 'unknown_credential_configuration' });
+      for (const credential_configuration_id of [undefined, '', 42]) {
+        const malformed = await credential(issuer, tokenResponse.access_token, { ...body, credential_configuration_id });
+        assert.equal(malformed.status, 400);
+        assert.deepEqual(await malformed.json(), { error: 'invalid_credential_request' });
+      }
       const invalidToken = await credential(issuer, 'invalid-token', body);
       assert.equal(invalidToken.status, 401);
       assert.match(invalidToken.headers.get('www-authenticate') ?? '', /^Bearer error="invalid_token"(?:,|$)/);
