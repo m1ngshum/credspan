@@ -95,7 +95,19 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
     let issuedSessionForOutage = '';
     let presentationForOutage = '';
     await t.test('management auth and strict fixed profile', async () => {
-      for (const authorization of ['', apiKey, `Basic ${apiKey}`, 'Bearer ', `Bearer ${apiKey}, Bearer ${apiKey}`]) assert.equal((await post('/api/roundtrips', {}, { 'content-type': 'application/json', authorization })).status, 401);
+      const resultUrl = `${origin}/api/roundtrips/${first.sessionId}`;
+      for (const authorization of [undefined, '', apiKey, `Basic ${apiKey}`, 'Bearer ', `Bearer ${apiKey} extra`, `Bearer x${apiKey.slice(1)}`, `Bearer ${apiKey}, Bearer ${apiKey}`]) {
+        const response = await fetch(resultUrl, { headers: authorization === undefined ? {} : { authorization } });
+        assert.equal(response.status, 401);
+        assert.equal(response.headers.get('www-authenticate'), 'Bearer realm="credspan-management"');
+        assert.deepEqual(await response.json(), { error: 'unauthorized' });
+      }
+      for (const authorization of [`bEaReR ${apiKey}`, `Bearer   ${apiKey}`]) {
+        const response = await fetch(resultUrl, { headers: { authorization } });
+        assert.equal(response.status, 200);
+        assert.equal(response.headers.get('www-authenticate'), null);
+        await response.text();
+      }
       const duplicateStatus = await new Promise<number>(resolve => { const req = httpRequest(`${origin}/api/roundtrips`, { method: 'POST', headers: ['Authorization', `Bearer ${apiKey}`, 'Authorization', `Bearer ${apiKey}`, 'Content-Type', 'application/json', 'Content-Length', '2'] }, res => { res.resume(); resolve(res.statusCode!); }); req.end('{}'); });
       assert.ok([400, 401].includes(duplicateStatus), 'Duplicate authorization must be rejected by the HTTP parser or authentication boundary');
       for (const body of [{ version: 'v1.draft21' }, { presentationExchange: {} }, { format: 'jwt_vc_json' }, { name: 'real subject' }, []]) assert.equal((await post('/api/roundtrips', body)).status, 400);
