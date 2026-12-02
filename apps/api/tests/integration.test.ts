@@ -236,6 +236,13 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
       const rejected = await fetch(endpoint, { method: 'POST', body: duplicate });
       assert.equal(rejected.status, 400);
       assert.deepEqual(await rejected.json(), { error: 'invalid_request' });
+      const duplicateDiscardedName = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: `${body}&__proto__=one&%5F_proto__=two`,
+      });
+      assert.equal(duplicateDiscardedName.status, 400);
+      assert.deepEqual(await duplicateDiscardedName.json(), { error: 'invalid_request' });
       const response = await fetch(endpoint, { method: 'POST', body });
       assert.equal(response.status, 200);
       assertPrivateHeaders(response);

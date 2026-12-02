@@ -161,7 +161,7 @@ export async function createRuntime(app: Express, config: Config, maintenance?: 
     response.setHeader('Cache-Control', 'no-store');
     const body = request.body;
     if (!request.is('application/x-www-form-urlencoded') || !body || typeof body !== 'object' || Array.isArray(body) ||
-        Object.values(body).some(Array.isArray) ||
+        response.locals.duplicateFormParameter === true || Object.values(body).some(Array.isArray) ||
         typeof body.grant_type !== 'string' || !validGrantType(body.grant_type) ||
         (body.client_id !== undefined && (typeof body.client_id !== 'string' || body.client_id.length > 2048)) ||
         ['authorization', 'dpop', 'oauth-client-attestation', 'oauth-client-attestation-pop'].some(header => request.headers[header] !== undefined)) {
