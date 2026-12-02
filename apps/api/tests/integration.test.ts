@@ -198,6 +198,29 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
       }
     });
 
+    await t.test('token endpoint treats a valueless client identifier as omitted', async () => {
+      const flow = await create();
+      const offerUrl = new URL(flow.offer).searchParams.get('credential_offer_uri')!;
+      const offer = await (await fetch(origin + new URL(offerUrl).pathname)).json();
+      const issuerPath = new URL(offer.credential_issuer).pathname;
+      const metadata = await (await fetch(`${origin}/.well-known/oauth-authorization-server${issuerPath}`)).json();
+      const endpoint = origin + new URL(metadata.token_endpoint).pathname;
+      const body = new URLSearchParams({
+        grant_type: PREAUTHORIZED,
+        'pre-authorized_code': offer.grants[PREAUTHORIZED]['pre-authorized_code'],
+        client_id: '',
+      });
+      const duplicate = new URLSearchParams(body);
+      duplicate.append('client_id', '');
+      const rejected = await fetch(endpoint, { method: 'POST', body: duplicate });
+      assert.equal(rejected.status, 400);
+      assert.deepEqual(await rejected.json(), { error: 'invalid_request' });
+      const response = await fetch(endpoint, { method: 'POST', body });
+      assert.equal(response.status, 200);
+      assertPrivateHeaders(response);
+      assert.equal(typeof (await response.json()).access_token, 'string');
+    });
+
     await t.test('truthful preauthorized metadata and actual external holder roundtrip', async () => {
       const offerUri = new URL(first.offer).searchParams.get('credential_offer_uri')!;
       const offerResponse = await fetch(offerUri.replace(configEnv.PUBLIC_URL, origin));

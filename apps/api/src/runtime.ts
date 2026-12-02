@@ -157,7 +157,7 @@ export async function createRuntime(app: Express, config: Config, maintenance?: 
     if (!request.is('application/x-www-form-urlencoded') || !body || typeof body !== 'object' || Array.isArray(body) ||
         Object.values(body).some(Array.isArray) ||
         typeof body.grant_type !== 'string' || !validGrantType(body.grant_type) ||
-        (body.client_id !== undefined && (typeof body.client_id !== 'string' || !body.client_id || body.client_id.length > 2048)) ||
+        (body.client_id !== undefined && (typeof body.client_id !== 'string' || body.client_id.length > 2048)) ||
         ['authorization', 'dpop', 'oauth-client-attestation', 'oauth-client-attestation-pop'].some(header => request.headers[header] !== undefined)) {
       response.status(400).json({ error: 'invalid_request' }); return;
     }
@@ -166,6 +166,8 @@ export async function createRuntime(app: Express, config: Config, maintenance?: 
     const code = body['pre-authorized_code'];
     if (Object.keys(body).some(key => !['grant_type', 'pre-authorized_code', 'client_id'].includes(key)) ||
         typeof code !== 'string' || !code || code.length > 256) { response.status(400).json({ error: 'invalid_request' }); return; }
+    // RFC 6749 §3.2 treats parameters sent without a value as omitted.
+    if (body.client_id === '') delete body.client_id;
     next();
   });
   app.post(issuerRoute(issuerConfig.credentialEndpointPath), (request, response, next) => {
