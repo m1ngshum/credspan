@@ -112,7 +112,7 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
       assert.ok([400, 401].includes(duplicateStatus), 'Duplicate authorization must be rejected by the HTTP parser or authentication boundary');
       for (const body of [{ version: 'v1.draft21' }, { presentationExchange: {} }, { format: 'jwt_vc_json' }, { name: 'real subject' }, []]) assert.equal((await post('/api/roundtrips', body)).status, 400);
     });
-    await t.test('credential endpoint accepts case-insensitive Bearer with one or more spaces', async () => {
+    await t.test('credential endpoint accepts case-insensitive Bearer with one or more spaces', async credentialTest => {
       const { publicKey, privateKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
       const jwk = publicKey.export({ format: 'jwk' });
       for (const prefix of ['Bearer ', 'bearer ', 'bEaReR   ']) {
@@ -135,9 +135,30 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
         const proof = await new SignJWT({ nonce: c_nonce })
           .setProtectedHeader({ alg: 'ES256', typ: 'openid4vci-proof+jwt', jwk })
           .setAudience(issuer.href).setIssuedAt().sign(privateKey);
-        const response = await post(`${issuer.pathname}/credential`, {
+        const path = `${issuer.pathname}/credential`;
+        const body = {
           credential_configuration_id: 'membership', proofs: { jwt: [proof] },
-        }, { 'content-type': 'application/json', authorization: prefix + access_token });
+        };
+        if (prefix === 'bEaReR   ') {
+          await credentialTest.test('rejects duplicate Authorization fields with a valid token and proof', async () => {
+            const url = new URL(path, origin);
+            const payload = JSON.stringify(body);
+            const response = await new Promise<IncomingMessage>((resolve, reject) => {
+              const request = httpRequest(url, { method: 'POST', headers: [
+                'Host', url.host,
+                'Authorization', prefix + access_token, 'authorization', `Bearer ${access_token}`,
+                'Content-Type', 'application/json', 'Content-Length', String(Buffer.byteLength(payload)),
+              ] }, resolve);
+              request.on('error', reject);
+              request.end(payload);
+            });
+            const chunks: Buffer[] = [];
+            for await (const chunk of response) chunks.push(chunk);
+            assert.equal(response.statusCode, 400);
+            assert.deepEqual(JSON.parse(Buffer.concat(chunks).toString()), { error: 'invalid_request' });
+          });
+        }
+        const response = await post(path, body, { 'content-type': 'application/json', authorization: prefix + access_token });
         assert.equal(response.status, 200, JSON.stringify(prefix));
         assertPrivateHeaders(response);
         assert.equal((await response.json()).credentials.length, 1);

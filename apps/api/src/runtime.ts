@@ -151,6 +151,8 @@ export async function createRuntime(app: Express, config: Config, maintenance?: 
     // OpenID4VCI 1.0 §8.3.1.2 gives an omitted mandatory proof its own error.
     if (body.proofs === undefined) { response.status(400).json({ error: 'invalid_proof' }); return; }
     if (!body.proofs || Object.keys(body.proofs).length !== 1 || !Array.isArray(body.proofs.jwt) || body.proofs.jwt.length !== 1 || typeof body.proofs.jwt[0] !== 'string') { response.status(400).json({ error: 'invalid_credential_request' }); return; }
+    const authorizationCount = request.rawHeaders.filter((name, index) => index % 2 === 0 && name.toLowerCase() === 'authorization').length;
+    if (authorizationCount > 1) { response.status(400).json({ error: 'invalid_request' }); return; }
     // RFC 6750 §2.1 permits multiple spaces. OAuth2 0.6.0 splits on a single space.
     const authorization = request.headers.authorization;
     if (authorization) request.headers.authorization = authorization.replace(/^Bearer {2,}([A-Za-z0-9._~+/-]+=*)$/i, 'Bearer $1');
