@@ -165,6 +165,26 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
       }
     });
 
+    await t.test('token endpoint reports unsupported grants with their standard parameters', async () => {
+      const issuerPath = `/issuer/${application!.runtime.identity.issuerId}`;
+      const metadata = await (await fetch(`${origin}/.well-known/oauth-authorization-server${issuerPath}`)).json();
+      const endpoint = origin + new URL(metadata.token_endpoint).pathname;
+      for (const [form, error] of [
+        [{ grant_type: 'refresh_token', refresh_token: 'unused-refresh-value' }, 'unsupported_grant_type'],
+        [{ grant_type: 'authorization_code', code: 'unused-code-value', redirect_uri: 'https://wallet.example/callback' }, 'unsupported_grant_type'],
+        [{ grant_type: 'urn:example:extension-grant' }, 'unsupported_grant_type'],
+        ['grant_type=refresh+token&refresh_token=unused', 'invalid_request'],
+        ['grant_type=refresh_token&refresh_token=one&refresh_token=two', 'invalid_request'],
+        ['grant_type=refresh_token&grant_type=authorization_code', 'invalid_request'],
+        [{ grant_type: PREAUTHORIZED, 'pre-authorized_code': 'unused-code-value', tx_code: '1234' }, 'invalid_request'],
+      ] as const) {
+        const response = await fetch(endpoint, { method: 'POST', body: new URLSearchParams(form) });
+        assert.equal(response.status, 400);
+        assertPrivateHeaders(response);
+        assert.deepEqual(await response.json(), { error });
+      }
+    });
+
     await t.test('truthful preauthorized metadata and actual external holder roundtrip', async () => {
       const offerUri = new URL(first.offer).searchParams.get('credential_offer_uri')!;
       const offerResponse = await fetch(offerUri.replace(configEnv.PUBLIC_URL, origin));
