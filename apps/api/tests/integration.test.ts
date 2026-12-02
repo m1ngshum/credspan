@@ -246,6 +246,13 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
       });
       assert.equal(duplicateDiscardedName.status, 400);
       assert.deepEqual(await duplicateDiscardedName.json(), { error: 'invalid_request' });
+      const valuedScope = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: `${body}&scope=membership]=detail`,
+      });
+      assert.equal(valuedScope.status, 400, 'scope remains unsupported when its value contains a literal ]=');
+      assert.deepEqual(await valuedScope.json(), { error: 'invalid_request' });
       const response = await fetch(endpoint, { method: 'POST', body });
       assert.equal(response.status, 200);
       assertPrivateHeaders(response);

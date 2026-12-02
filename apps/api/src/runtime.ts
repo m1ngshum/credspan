@@ -159,22 +159,22 @@ export async function createRuntime(app: Express, config: Config, maintenance?: 
   });
   app.post(issuerRoute(issuerConfig.accessTokenEndpointPath), (request, response, next) => {
     response.setHeader('Cache-Control', 'no-store');
-    const body = request.body;
-    if (!request.is('application/x-www-form-urlencoded') || !body || typeof body !== 'object' || Array.isArray(body) ||
-        response.locals.duplicateFormParameter === true || Object.values(body).some(Array.isArray) ||
-        typeof body.grant_type !== 'string' || !validGrantType(body.grant_type) ||
-        (body.client_id !== undefined && (typeof body.client_id !== 'string' || body.client_id.length > 2048)) ||
+    const form: ReadonlyMap<string, string> | undefined = response.locals.tokenForm;
+    const grantType = form?.get('grant_type');
+    const clientId = form?.get('client_id');
+    if (!request.is('application/x-www-form-urlencoded') || !form || grantType === undefined || !validGrantType(grantType) ||
+        (clientId !== undefined && clientId.length > 2048) ||
         ['authorization', 'dpop', 'oauth-client-attestation', 'oauth-client-attestation-pop'].some(header => request.headers[header] !== undefined)) {
       response.status(400).json({ error: 'invalid_request' }); return;
     }
     // Classify unsupported grants before applying the pre-authorized parameter rules (RFC 6749 §5.2).
-    if (body.grant_type !== PREAUTHORIZED) { response.status(400).json({ error: 'unsupported_grant_type' }); return; }
-    const code = body['pre-authorized_code'];
+    if (grantType !== PREAUTHORIZED) { response.status(400).json({ error: 'unsupported_grant_type' }); return; }
+    const code = form.get('pre-authorized_code');
     // RFC 6749 §3.2 treats valueless parameters as omitted after duplicate detection.
-    if (unsupportedPreauthorizedParameters.some(key => Object.hasOwn(body, key) && body[key] !== '') ||
-        typeof code !== 'string' || !code || code.length > 256) { response.status(400).json({ error: 'invalid_request' }); return; }
+    if (unsupportedPreauthorizedParameters.some(key => (form.get(key) ?? '') !== '') ||
+        !code || code.length > 256) { response.status(400).json({ error: 'invalid_request' }); return; }
     // Ignore unrecognized parameters (OpenID4VCI §6.1) and omit empty client_id (RFC 6749 §3.2).
-    request.body = { grant_type: PREAUTHORIZED, 'pre-authorized_code': code, ...(body.client_id && { client_id: body.client_id }) };
+    request.body = { grant_type: PREAUTHORIZED, 'pre-authorized_code': code, ...(clientId && { client_id: clientId }) };
     next();
   });
   app.post(issuerRoute(issuerConfig.credentialEndpointPath), (request, response, next) => {

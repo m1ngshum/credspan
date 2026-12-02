@@ -56,19 +56,22 @@ export async function createApplication(config: Config) {
   server.use(express.json({ limit: '32kb' }), express.urlencoded({
     extended: false,
     limit: '32kb',
-    verify(_request, response, body) {
-      // Check decoded name bytes before qs builds the object and discards some names.
-      const names = new Set<string>();
+    verify(_request, response, body, encoding) {
+      // Parse the token form before qs can reinterpret delimiters or discard names.
+      const form = new Map<string, string>();
+      const decode = (value: string) => {
+        const bytes = value.replace(/\+|%([\da-f]{2})/gi, (_match, hex: string | undefined) =>
+          hex ? String.fromCharCode(Number.parseInt(hex, 16)) : ' ');
+        return encoding === 'iso-8859-1' ? bytes : Buffer.from(bytes, 'latin1').toString('utf8');
+      };
       for (const field of body.toString('latin1').split('&')) {
         if (!field) continue;
-        const name = field.split('=', 1)[0].replace(/\+|%([\da-f]{2})/gi, (_match, hex: string | undefined) =>
-          hex ? String.fromCharCode(Number.parseInt(hex, 16)) : ' ');
-        if (names.has(name)) {
-          (response as express.Response).locals.duplicateFormParameter = true;
-          return;
-        }
-        names.add(name);
+        const separator = field.indexOf('=');
+        const name = decode(separator === -1 ? field : field.slice(0, separator));
+        if (form.has(name)) return;
+        form.set(name, separator === -1 ? '' : decode(field.slice(separator + 1)));
       }
+      (response as express.Response).locals.tokenForm = form;
     },
   }));
   server.use(((error, request, response, _next) => {
