@@ -12,12 +12,12 @@ import { createServer } from 'node:net';
 import { inflateSync } from 'node:zlib';
 import { request as httpRequest, createServer as createHttpServer, type IncomingMessage } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
-import { CompactEncrypt, decodeJwt, importJWK, type JWK } from 'jose';
+import { CompactEncrypt, decodeJwt, importJWK, SignJWT, type JWK } from 'jose';
 import { DifPresentationExchangeService, Kms, WebDidResolver, type AgentContext, type SdJwtVcApi } from '@credo-ts/core';
 import { createApplication } from '../src/app.js';
 import { readConfig } from '../src/config.js';
 import { OpenId4VcIssuerService, OpenId4VpVerifierService, OpenId4VcIssuanceSessionRepository, OpenId4VcVerificationSessionRepository } from '@credo-ts/openid4vc';
-import { claimVerification, IDENTITY_RECORD } from '../src/runtime.js';
+import { claimVerification, IDENTITY_RECORD, PREAUTHORIZED } from '../src/runtime.js';
 
 const exec = promisify(execFile);
 const PG = 'postgres:18.6@sha256:e3d24f6906d0760bf4da0dae872415391ededefad23fd471c47dc53b0ddf3c42';
@@ -112,6 +112,38 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
       assert.ok([400, 401].includes(duplicateStatus), 'Duplicate authorization must be rejected by the HTTP parser or authentication boundary');
       for (const body of [{ version: 'v1.draft21' }, { presentationExchange: {} }, { format: 'jwt_vc_json' }, { name: 'real subject' }, []]) assert.equal((await post('/api/roundtrips', body)).status, 400);
     });
+    await t.test('credential endpoint accepts case-insensitive Bearer with one or more spaces', async () => {
+      const { publicKey, privateKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+      const jwk = publicKey.export({ format: 'jwk' });
+      for (const prefix of ['Bearer ', 'bearer ', 'bEaReR   ']) {
+        const { offer: offerUrl } = await create();
+        const offerUri = new URL(offerUrl).searchParams.get('credential_offer_uri')!;
+        const offerResponse = await fetch(offerUri.replace(configEnv.PUBLIC_URL, origin));
+        assert.equal(offerResponse.status, 200);
+        const offer = await offerResponse.json();
+        const issuer = new URL(offer.credential_issuer);
+        const tokenResponse = await fetch(`${origin}${issuer.pathname}/token`, {
+          method: 'POST', body: new URLSearchParams({
+            grant_type: PREAUTHORIZED, 'pre-authorized_code': offer.grants[PREAUTHORIZED]['pre-authorized_code'],
+          }),
+        });
+        assert.equal(tokenResponse.status, 200);
+        const { access_token } = await tokenResponse.json();
+        const nonceResponse = await fetch(`${origin}${issuer.pathname}/nonce`, { method: 'POST' });
+        assert.equal(nonceResponse.status, 200);
+        const { c_nonce } = await nonceResponse.json();
+        const proof = await new SignJWT({ nonce: c_nonce })
+          .setProtectedHeader({ alg: 'ES256', typ: 'openid4vci-proof+jwt', jwk })
+          .setAudience(issuer.href).setIssuedAt().sign(privateKey);
+        const response = await post(`${issuer.pathname}/credential`, {
+          credential_configuration_id: 'membership', proofs: { jwt: [proof] },
+        }, { 'content-type': 'application/json', authorization: prefix + access_token });
+        assert.equal(response.status, 200, JSON.stringify(prefix));
+        assertPrivateHeaders(response);
+        assert.equal((await response.json()).credentials.length, 1);
+      }
+    });
+
     await t.test('truthful preauthorized metadata and actual external holder roundtrip', async () => {
       const offerUri = new URL(first.offer).searchParams.get('credential_offer_uri')!;
       const offerResponse = await fetch(offerUri.replace(configEnv.PUBLIC_URL, origin));
