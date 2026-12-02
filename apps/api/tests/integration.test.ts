@@ -362,7 +362,9 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
       for (const [path, init, status, error] of [
         ['/API/roundtrips/', {}, 401, 'unauthorized'],
         [offer.pathname, { headers: { origin: 'https://invalid.example' } }, 403, 'invalid_origin'],
-        [`${issuerPath}/ToKeN/`, invalidJson, 400, 'invalid_body'],
+        [`${issuerPath}/ToKeN/`, invalidJson, 400, 'invalid_request'],
+        [`${issuerPath}/token`, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded; charset=utf-16' }, body: 'grant_type=refresh_token' }, 400, 'invalid_request'],
+        [`${issuerPath}/token`, { method: 'POST', body: new URLSearchParams({ grant_type: 'a'.repeat(32 * 1024) }) }, 413, 'invalid_body'],
         [`${issuerPath}/CrEdEnTiAl/`, invalidJson, 400, 'invalid_credential_request'],
         [callback.pathname + callback.search, invalidJson, 400, 'invalid_body'],
       ] as const) {

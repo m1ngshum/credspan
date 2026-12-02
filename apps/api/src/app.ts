@@ -75,11 +75,15 @@ export async function createApplication(config: Config) {
     },
   }));
   server.use(((error, request, response, _next) => {
+    const status = error?.type === 'entity.too.large' ? 413 : 400;
+    const isPost = request.method === 'POST';
+    // RFC 6749 §5.2 applies even when body parsing fails before the token handler.
+    const malformedTokenBody = status === 400 && isPost && /^\/issuer\/[^/]+\/token\/?$/i.test(request.path);
     // OpenID4VCI 1.0 §8.3.1.2 also covers malformed JSON rejected before the issuer route.
-    const malformedCredentialJson = error?.type === 'entity.parse.failed' && request.method === 'POST' &&
+    const malformedCredentialJson = error?.type === 'entity.parse.failed' && isPost &&
       /^\/issuer\/[^/]+\/credential\/?$/i.test(request.path) && request.is('application/json');
-    response.status(error?.type === 'entity.too.large' ? 413 : 400).json({
-      error: malformedCredentialJson ? 'invalid_credential_request' : 'invalid_body',
+    response.status(status).json({
+      error: malformedTokenBody ? 'invalid_request' : malformedCredentialJson ? 'invalid_credential_request' : 'invalid_body',
     });
   }) as import('express').ErrorRequestHandler);
   server.use('/api', (request, response, next) => {
