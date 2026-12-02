@@ -165,6 +165,15 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
         const body = {
           credential_configuration_id: 'membership', proofs: { jwt: [proof] },
         };
+        if (prefix === 'Bearer ') {
+          await credentialTest.test('challenges a credential request without authentication', async () => {
+            const response = await post(path, body, { 'content-type': 'application/json' });
+            assert.equal(response.status, 401);
+            assert.equal(response.headers.get('www-authenticate'), 'Bearer realm="credspan-credential"');
+            assertPrivateHeaders(response);
+            assert.equal(await response.text(), '');
+          });
+        }
         if (prefix === 'bEaReR   ') {
           await credentialTest.test('rejects duplicate Authorization fields with a valid token and proof', async () => {
             const url = new URL(path, origin);
