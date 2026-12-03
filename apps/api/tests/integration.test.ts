@@ -1082,6 +1082,22 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
       const restartedBits = inflateSync(Buffer.from((decodeJwt(await application.runtime.policy.statusToken()).status_list as { lst: string }).lst, 'base64url'), { maxOutputLength: 128 });
       assert.deepEqual(restartedBits, bits, 'PostgreSQL and application restart preserve every signed revocation bit');
     });
+    await t.test('roundtrip status reads are scoped to the active verifier', async () => {
+      const activeFlow = await create();
+      const activeStatus = await fetch(`${origin}/api/roundtrips/${activeFlow.sessionId}`, { headers: management });
+      assert.equal(activeStatus.status, 200);
+      assert.deepEqual(await activeStatus.json(), { cryptographicState: 'RequestCreated', version: 'v1' });
+      assert.equal((await fetch(`${origin}/api/roundtrips/${randomUUID()}`, { headers: management })).status, 404);
+      const alternateVerifier = await application!.runtime.agent.openid4vc.verifier.createVerifier();
+      const alternateRequest = await application!.runtime.agent.openid4vc.verifier.createAuthorizationRequest({
+        verifierId: alternateVerifier.verifierId,
+        version: 'v1',
+        requestSigner: { method: 'did', didUrl: application!.runtime.identity.kid },
+        dcql: { query: DCQL },
+      });
+      assert.equal((await fetch(`${origin}/api/roundtrips/${alternateRequest.verificationSession.id}`, { headers: management })).status, 404);
+      assert.equal((await fetch(`${origin}/api/presentation-requests/${alternateRequest.verificationSession.id}/result`, { headers: management })).status, 404);
+    });
     await t.test('stable identity references survive unrelated records and fail closed when missing', async () => {
       await startSecond(); await stopSecond();
       const agent = application!.runtime.agent;
@@ -1101,22 +1117,6 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
       await expectStartupFailure();
       assert.deepEqual((await agent.genericRecords.findById(IDENTITY_RECORD))?.content, record.content);
       assert.equal((await agent.dids.getCreatedDids({ method: 'key' })).length, didCount);
-    });
-    await t.test('roundtrip status reads are scoped to the active verifier', async () => {
-      const activeFlow = await create();
-      const activeStatus = await fetch(`${origin}/api/roundtrips/${activeFlow.sessionId}`, { headers: management });
-      assert.equal(activeStatus.status, 200);
-      assert.deepEqual(await activeStatus.json(), { cryptographicState: 'RequestCreated', version: 'v1' });
-      assert.equal((await fetch(`${origin}/api/roundtrips/${randomUUID()}`, { headers: management })).status, 404);
-      const alternateVerifier = await application!.runtime.agent.openid4vc.verifier.createVerifier();
-      const alternateRequest = await application!.runtime.agent.openid4vc.verifier.createAuthorizationRequest({
-        verifierId: alternateVerifier.verifierId,
-        version: 'v1',
-        requestSigner: { method: 'did', didUrl: application!.runtime.identity.kid },
-        dcql: { query: DCQL },
-      });
-      assert.equal((await fetch(`${origin}/api/roundtrips/${alternateRequest.verificationSession.id}`, { headers: management })).status, 404);
-      assert.equal((await fetch(`${origin}/api/presentation-requests/${alternateRequest.verificationSession.id}/result`, { headers: management })).status, 404);
     });
     await t.test('storage unavailable fails closed before verification', async () => {
       const context: AgentContext = application!.runtime.agent.context;
