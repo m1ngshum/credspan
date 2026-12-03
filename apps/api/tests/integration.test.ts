@@ -161,6 +161,36 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
         assert.deepEqual(await unsupported.json(), { error: 'invalid_credential_request' });
       }
     });
+    await t.test('credential endpoint rejects repeated JSON parameters', async () => {
+      const path = `/issuer/${application!.runtime.identity.issuerId}/credential`;
+      const headers = { 'content-type': 'application/json' };
+      for (const rawBody of [
+        '{"credential_configuration_id":"membership","credential_configuration_id":"membership"}',
+        '{"credential_configuration_id":"other","\\u0063redential_configuration_id":"other"}',
+        '{"credential_configuration_id":"membership","proofs":{"jwt":["p"]},"proofs":{"jwt":["q"]}}',
+        '{"credential_configuration_id":"membership","proofs":{"jwt":["p"],"jwt":["q"]}}',
+        '{"credential_configuration_id":"membership","wallet_extension":1,"wallet_extension":2}',
+        '{"credential_configuration_id":"membership","__proto__":1,"\\u005f_proto__":2}',
+        '{"credential_configuration_id":"membership","wallet_extension":{"version":1,"version":2}}',
+      ]) {
+        const response = await fetch(origin + path, { method: 'POST', headers, body: rawBody });
+        assert.equal(response.status, 400, rawBody);
+        assertPrivateHeaders(response);
+        assert.deepEqual(await response.json(), { error: 'invalid_credential_request' });
+      }
+      const separateObjects = await fetch(origin + path, {
+        method: 'POST', headers,
+        body: '{"credential_configuration_id":"membership","wallet_extension":{"version":1},"other":{"version":2}}',
+      });
+      assert.equal(separateObjects.status, 400);
+      assert.deepEqual(await separateObjects.json(), { error: 'invalid_proof' });
+      const oversized = await fetch(origin + path, {
+        method: 'POST', headers,
+        body: JSON.stringify({ credential_configuration_id: 'membership', padding: 'x'.repeat(32 * 1024) }),
+      });
+      assert.equal(oversized.status, 413);
+      assert.deepEqual(await oversized.json(), { error: 'invalid_body' });
+    });
     await t.test('credential endpoint accepts case-insensitive Bearer with one or more spaces', async credentialTest => {
       const { publicKey, privateKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
       const jwk = publicKey.export({ format: 'jwk' });
@@ -612,6 +642,20 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
       assert.deepEqual(await invalidIdentifier.json(), { error: 'invalid_credential_request' });
       assert.equal((await credential(issuer, tokenResponse.access_token, { credential_configuration_id: 'membership', proofs: { jwt: [body.proofs.jwt[0], body.proofs.jwt[0]] } })).status, 400);
       for (const suffix of ['CREDENTIAL', 'credential/', 'CrEdEnTiAl/']) assert.equal((await fetch(`${issuer}/${suffix}`.replace(configEnv.PUBLIC_URL, origin), { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${tokenResponse.access_token}` }, body: JSON.stringify(unsupportedIdentifier) })).status, 400);
+      const proofToken = JSON.stringify(body.proofs.jwt[0]);
+      for (const rawDuplicate of [
+        `{"credential_configuration_id":"membership","credential_configuration_id":"membership","proofs":{"jwt":[${proofToken}]}}`,
+        `{"credential_configuration_id":"membership","proofs":{"jwt":[${proofToken}],"jwt":[${proofToken}]}}`,
+      ]) {
+        const duplicateResponse = await fetch(`${origin}${issuerPath}/credential`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', authorization: `Bearer ${tokenResponse.access_token}` },
+          body: rawDuplicate,
+        });
+        assert.equal(duplicateResponse.status, 400);
+        assertPrivateHeaders(duplicateResponse);
+        assert.deepEqual(await duplicateResponse.json(), { error: 'invalid_credential_request' });
+      }
       assert.equal((await info(issued.id)).credentialAttempted, false);
       const extendedBody = { ...body, credentialId: 'forged' };
       const credentials = await Promise.all([credential(issuer, tokenResponse.access_token, extendedBody), credential(issuer, tokenResponse.access_token, extendedBody, secondPort)]);

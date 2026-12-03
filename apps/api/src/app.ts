@@ -53,39 +53,7 @@ export async function createApplication(config: Config) {
     };
     next();
   });
-  server.use(express.json({ limit: '32kb' }), express.urlencoded({
-    extended: false,
-    limit: '32kb',
-    verify(_request, response, body, encoding) {
-      // Parse the token form before qs can reinterpret delimiters or discard names.
-      const form = new Map<string, string>();
-      const decode = (value: string) => {
-        const bytes = value.replace(/\+|%([\da-f]{2})/gi, (_match, hex: string | undefined) =>
-          hex ? String.fromCharCode(Number.parseInt(hex, 16)) : ' ');
-        return encoding === 'iso-8859-1' ? bytes : Buffer.from(bytes, 'latin1').toString('utf8');
-      };
-      for (const field of body.toString('latin1').split('&')) {
-        if (!field) continue;
-        const separator = field.indexOf('=');
-        const name = decode(separator === -1 ? field : field.slice(0, separator));
-        if (form.has(name)) return;
-        form.set(name, separator === -1 ? '' : decode(field.slice(separator + 1)));
-      }
-      (response as express.Response).locals.tokenForm = form;
-    },
-  }));
-  server.use(((error, request, response, _next) => {
-    const status = error?.type === 'entity.too.large' ? 413 : 400;
-    const isPost = request.method === 'POST';
-    // RFC 6749 §5.2 applies even when body parsing fails before the token handler.
-    const malformedTokenBody = status === 400 && isPost && /^\/issuer\/[^/]+\/token\/?$/i.test(request.path);
-    // OpenID4VCI 1.0 §8.3.1.2 also covers malformed JSON rejected before the issuer route.
-    const malformedCredentialJson = error?.type === 'entity.parse.failed' && isPost &&
-      /^\/issuer\/[^/]+\/credential\/?$/i.test(request.path) && request.is('application/json');
-    response.status(status).json({
-      error: malformedTokenBody ? 'invalid_request' : malformedCredentialJson ? 'invalid_credential_request' : 'invalid_body',
-    });
-  }) as import('express').ErrorRequestHandler);
+  installBodyParsers(server);
   server.use('/api', (request, response, next) => {
     const authorizationCount = request.rawHeaders.filter((_value, index) => index % 2 === 0 && request.rawHeaders[index].toLowerCase() === 'authorization').length;
     const bearer = request.headers.authorization?.match(/^Bearer +([^ ]+)$/i);
@@ -129,4 +97,211 @@ async function bounded<T>(work: Promise<T>, milliseconds: number): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
   try { return await Promise.race([work, new Promise<never>((_resolve, reject) => { timer = setTimeout(() => reject(Error('Readiness timeout')), milliseconds); timer.unref(); })]); }
   finally { if (timer) clearTimeout(timer); }
+}
+
+const CREDENTIAL_ENDPOINT_PATH = /^\/issuer\/[^/]+\/credential\/?$/i;
+
+/** Install the bounded JSON and URL-encoded body parsers and error mapper. */
+export function installBodyParsers(server: express.Express) {
+  server.use(express.json({
+    limit: '32kb',
+    verify(request, response, body, encoding) {
+      if (request.method === 'POST' && CREDENTIAL_ENDPOINT_PATH.test((request as express.Request).path)) {
+        // Detect repeated JSON member names before JSON.parse collapses them.
+        (response as express.Response).locals.credentialJsonValid = !hasDuplicateJsonBody(body, encoding);
+      }
+    },
+  }), express.urlencoded({
+    extended: false,
+    limit: '32kb',
+    verify(_request, response, body, encoding) {
+      // Parse the token form before qs can reinterpret delimiters or discard names.
+      const form = new Map<string, string>();
+      const decode = (value: string) => {
+        const bytes = value.replace(/\+|%([\da-f]{2})/gi, (_match, hex: string | undefined) =>
+          hex ? String.fromCharCode(Number.parseInt(hex, 16)) : ' ');
+        return encoding === 'iso-8859-1' ? bytes : Buffer.from(bytes, 'latin1').toString('utf8');
+      };
+      for (const field of body.toString('latin1').split('&')) {
+        if (!field) continue;
+        const separator = field.indexOf('=');
+        const name = decode(separator === -1 ? field : field.slice(0, separator));
+        if (form.has(name)) return;
+        form.set(name, separator === -1 ? '' : decode(field.slice(separator + 1)));
+      }
+      (response as express.Response).locals.tokenForm = form;
+    },
+  }));
+  server.use(((error, request, response, _next) => {
+    const status = error?.type === 'entity.too.large' ? 413 : 400;
+    const isPost = request.method === 'POST';
+    // RFC 6749 §5.2 applies even when body parsing fails before the token handler.
+    const malformedTokenBody = status === 400 && isPost && /^\/issuer\/[^/]+\/token\/?$/i.test(request.path);
+    // OpenID4VCI 1.0 §8.3.1.2 also covers malformed JSON rejected before the issuer route.
+    const malformedCredentialJson = error?.type === 'entity.parse.failed' && isPost &&
+      CREDENTIAL_ENDPOINT_PATH.test(request.path) && request.is('application/json');
+    response.status(status).json({
+      error: malformedTokenBody ? 'invalid_request' : malformedCredentialJson ? 'invalid_credential_request' : 'invalid_body',
+    });
+  }) as import('express').ErrorRequestHandler);
+}
+
+/** Decode a raw JSON buffer using the request charset and report duplicate object keys. */
+export function hasDuplicateJsonBody(body: Buffer, encoding?: string): boolean {
+  const text = decodeJsonText(body, encoding);
+  return text === undefined ? true : hasDuplicateJsonMembers(text);
+}
+
+function decodeJsonText(body: Buffer, encoding = 'utf-8'): string | undefined {
+  const charset = encoding.toLowerCase();
+  if (charset === 'utf-8' || charset === 'utf8') return new TextDecoder('utf-8').decode(body);
+  if (charset === 'utf-16le' || charset === 'utf-16be') return new TextDecoder(charset).decode(body);
+  if (charset === 'utf-16') {
+    const bigEndian = body.length >= 2 && body[0] === 0xfe && body[1] === 0xff;
+    return new TextDecoder(bigEndian ? 'utf-16be' : 'utf-16le').decode(body);
+  }
+  if (charset === 'utf-32' || charset === 'utf-32le' || charset === 'utf-32be') {
+    const bigEndian = charset === 'utf-32be' ||
+      (charset === 'utf-32' && body.length >= 4 && body[0] === 0 && body[1] === 0 && body[2] === 0xfe && body[3] === 0xff);
+    let text = '';
+    for (let offset = 0; offset + 4 <= body.length; offset += 4) {
+      const codePoint = bigEndian ? body.readUInt32BE(offset) : body.readUInt32LE(offset);
+      if (offset === 0 && codePoint === 0xfeff) continue;
+      text += codePoint <= 0x10ffff && (codePoint < 0xd800 || codePoint > 0xdfff)
+        ? String.fromCodePoint(codePoint)
+        : '\ufffd';
+    }
+    return text;
+  }
+  return undefined;
+}
+
+function skipWhitespace(text: string, index: number) {
+  while (index < text.length) {
+    const code = text.charCodeAt(index);
+    if (code !== 0x20 && code !== 0x09 && code !== 0x0a && code !== 0x0d) break;
+    index++;
+  }
+  return index;
+}
+
+function scanStringEnd(text: string, start: number) {
+  let index = start + 1;
+  while (index < text.length) {
+    const code = text.charCodeAt(index);
+    if (code === 0x22) return index + 1;
+    if (code === 0x5c) {
+      index += 2;
+      continue;
+    }
+    if (code < 0x20) return -1;
+    index++;
+  }
+  return -1;
+}
+
+function decodeJsonString(text: string, start: number, end: number): string | undefined {
+  const backslash = text.indexOf('\\', start + 1);
+  if (backslash === -1 || backslash >= end - 1) return text.slice(start + 1, end - 1);
+  try {
+    const value: unknown = JSON.parse(text.slice(start, end));
+    return typeof value === 'string' ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function isPrimitiveChar(code: number) {
+  return (code >= 0x30 && code <= 0x39) ||
+    (code >= 0x41 && code <= 0x5a) ||
+    (code >= 0x61 && code <= 0x7a) ||
+    code === 0x2d || code === 0x2b || code === 0x2e;
+}
+
+/** Return true when any JSON object in the document repeats a decoded member name. */
+export function hasDuplicateJsonMembers(text: string): boolean {
+  let index = skipWhitespace(text, 0);
+  if (index >= text.length) return false;
+
+  const stack: Array<{ kind: 'object'; keys: Set<string> } | { kind: 'array' }> = [];
+  let state: 'value' | 'key' | 'afterValue' = 'value';
+
+  while (index <= text.length) {
+    index = skipWhitespace(text, index);
+    if (state === 'value') {
+      if (index >= text.length) return false;
+      const code = text.charCodeAt(index);
+      if (code === 0x7b) {
+        index = skipWhitespace(text, index + 1);
+        if (text.charCodeAt(index) === 0x7d) {
+          index++;
+          state = 'afterValue';
+        } else {
+          stack.push({ kind: 'object', keys: new Set() });
+          state = 'key';
+        }
+      } else if (code === 0x5b) {
+        index = skipWhitespace(text, index + 1);
+        if (text.charCodeAt(index) === 0x5d) {
+          index++;
+          state = 'afterValue';
+        } else {
+          stack.push({ kind: 'array' });
+          state = 'value';
+        }
+      } else if (code === 0x22) {
+        const end = scanStringEnd(text, index);
+        if (end === -1) return false;
+        index = end;
+        state = 'afterValue';
+      } else {
+        const start = index;
+        while (index < text.length && isPrimitiveChar(text.charCodeAt(index))) index++;
+        if (index === start) return false;
+        state = 'afterValue';
+      }
+      continue;
+    }
+
+    if (state === 'key') {
+      if (index >= text.length || text.charCodeAt(index) !== 0x22) return false;
+      const end = scanStringEnd(text, index);
+      if (end === -1) return false;
+      const key = decodeJsonString(text, index, end);
+      if (key === undefined) return false;
+      const top = stack[stack.length - 1];
+      if (!top || top.kind !== 'object') return false;
+      if (top.keys.has(key)) return true;
+      top.keys.add(key);
+      index = skipWhitespace(text, end);
+      if (index >= text.length || text.charCodeAt(index) !== 0x3a) return false;
+      index++;
+      state = 'value';
+      continue;
+    }
+
+    if (stack.length === 0 || index >= text.length) return false;
+    const top = stack[stack.length - 1];
+    const code = text.charCodeAt(index);
+    if (top.kind === 'object') {
+      if (code === 0x2c) {
+        index++;
+        state = 'key';
+      } else if (code === 0x7d) {
+        index++;
+        stack.pop();
+      } else {
+        return false;
+      }
+    } else if (code === 0x2c) {
+      index++;
+      state = 'value';
+    } else if (code === 0x5d) {
+      index++;
+      stack.pop();
+    } else {
+      return false;
+    }
+  }
+  return false;
 }

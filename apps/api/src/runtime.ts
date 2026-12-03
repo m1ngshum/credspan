@@ -7,7 +7,7 @@ import { AskarModule } from '@credo-ts/askar';
 import { NativeAskar } from '@openwallet-foundation/askar-nodejs';
 import { OpenId4VcModule, OpenId4VcIssuerService, OpenId4VpVerifierService, OpenId4VcVerificationSessionState, type OpenId4VcVerificationTypes } from '@credo-ts/openid4vc';
 import { Oauth2ServerErrorResponseError } from '@openid4vc/oauth2';
-import type { Express } from 'express';
+import type { Express, RequestHandler } from 'express';
 import { createVerificationPolicy, credentialRecordId, MEMBERSHIP_HOLDER_ALGORITHM, validateMembershipPresentationHeaders, validateStatusToken, type VerificationPolicy } from './verification.js';
 import { createFence, assertMaintenanceLock } from './control.js';
 import type { Config } from './config.js';
@@ -107,6 +107,37 @@ export function installPreauthorizedMetadata(service: OpenId4VcIssuerService) {
   };
 }
 
+/** Validate the OpenID4VCI credential request boundary before auth or issuance state changes. */
+export const validateCredentialRequest: RequestHandler = (request, response, next) => {
+  // OpenID4VCI 1.0 §8.2 requires JSON for unencrypted credential requests.
+  if (!request.is('application/json')) { response.status(400).json({ error: 'invalid_credential_request' }); return; }
+  const body = request.body;
+  if (response.locals.credentialJsonValid !== true || !body || typeof body !== 'object' || Object.hasOwn(body, 'credential_identifier') || Object.hasOwn(body, 'credential_response_encryption') || typeof body.credential_configuration_id !== 'string' || !body.credential_configuration_id) { response.status(400).json({ error: 'invalid_credential_request' }); return; }
+  if (body.credential_configuration_id !== 'membership') { response.status(400).json({ error: 'unknown_credential_configuration' }); return; }
+  // OpenID4VCI 1.0 §8.3.1.2 gives an omitted mandatory proof its own error.
+  if (body.proofs === undefined) { response.status(400).json({ error: 'invalid_proof' }); return; }
+  if (!body.proofs || Object.keys(body.proofs).length !== 1 || !Array.isArray(body.proofs.jwt) || body.proofs.jwt.length !== 1 || typeof body.proofs.jwt[0] !== 'string') { response.status(400).json({ error: 'invalid_credential_request' }); return; }
+  // Ignore unrecognized top-level parameters as required by OpenID4VCI 1.0 §8.2.
+  request.body = { credential_configuration_id: body.credential_configuration_id, proofs: body.proofs };
+  const authorizationCount = request.rawHeaders.filter((name, index) => index % 2 === 0 && name.toLowerCase() === 'authorization').length;
+  if (authorizationCount > 1) { response.status(400).json({ error: 'invalid_request' }); return; }
+  const authorization = request.headers.authorization;
+  if (!authorization) {
+    // RFC 6750 §3 calls for a Bearer challenge without an error when credentials are absent.
+    response.set('WWW-Authenticate', 'Bearer realm="credspan-credential"').status(401).end();
+    return;
+  }
+  // RFC 6750 §2.1 permits multiple spaces. OAuth2 0.6.0 splits on a single space.
+  request.headers.authorization = authorization.replace(/^Bearer {2,}([A-Za-z0-9._~+/-]+=*)$/i, 'Bearer $1');
+  const status = response.status.bind(response);
+  response.status = code => {
+    // Credo 0.7.5 sets the challenge before sending 403. RFC 6750 §3.1 uses 401 for invalid tokens.
+    const challenge = response.get('WWW-Authenticate');
+    return status(code === 403 && challenge?.startsWith('Bearer error="invalid_token"') ? 401 : code);
+  };
+  next();
+};
+
 export type Maintenance = { operation: 'provision' | 'retire' | 'rekey' | 'upgrade'; previousGeneration?: string; newStoreKey?: string; operationId?: string };
 export async function createRuntime(app: Express, config: Config, maintenance?: Maintenance) {
   if (maintenance) assertMaintenanceLock(config.controlDirectory, maintenance.operationId, maintenance.operation, config.hosted);
@@ -177,35 +208,7 @@ export async function createRuntime(app: Express, config: Config, maintenance?: 
     request.body = { grant_type: PREAUTHORIZED, 'pre-authorized_code': code, ...(clientId && { client_id: clientId }) };
     next();
   });
-  app.post(issuerRoute(issuerConfig.credentialEndpointPath), (request, response, next) => {
-    // OpenID4VCI 1.0 §8.2 requires JSON for unencrypted credential requests.
-    if (!request.is('application/json')) { response.status(400).json({ error: 'invalid_credential_request' }); return; }
-    const body = request.body;
-    if (!body || typeof body !== 'object' || Object.hasOwn(body, 'credential_identifier') || Object.hasOwn(body, 'credential_response_encryption') || typeof body.credential_configuration_id !== 'string' || !body.credential_configuration_id) { response.status(400).json({ error: 'invalid_credential_request' }); return; }
-    if (body.credential_configuration_id !== 'membership') { response.status(400).json({ error: 'unknown_credential_configuration' }); return; }
-    // OpenID4VCI 1.0 §8.3.1.2 gives an omitted mandatory proof its own error.
-    if (body.proofs === undefined) { response.status(400).json({ error: 'invalid_proof' }); return; }
-    if (!body.proofs || Object.keys(body.proofs).length !== 1 || !Array.isArray(body.proofs.jwt) || body.proofs.jwt.length !== 1 || typeof body.proofs.jwt[0] !== 'string') { response.status(400).json({ error: 'invalid_credential_request' }); return; }
-    // Ignore unrecognized top-level parameters as required by OpenID4VCI 1.0 §8.2.
-    request.body = { credential_configuration_id: body.credential_configuration_id, proofs: body.proofs };
-    const authorizationCount = request.rawHeaders.filter((name, index) => index % 2 === 0 && name.toLowerCase() === 'authorization').length;
-    if (authorizationCount > 1) { response.status(400).json({ error: 'invalid_request' }); return; }
-    const authorization = request.headers.authorization;
-    if (!authorization) {
-      // RFC 6750 §3 calls for a Bearer challenge without an error when credentials are absent.
-      response.set('WWW-Authenticate', 'Bearer realm="credspan-credential"').status(401).end();
-      return;
-    }
-    // RFC 6750 §2.1 permits multiple spaces. OAuth2 0.6.0 splits on a single space.
-    request.headers.authorization = authorization.replace(/^Bearer {2,}([A-Za-z0-9._~+/-]+=*)$/i, 'Bearer $1');
-    const status = response.status.bind(response);
-    response.status = code => {
-      // Credo 0.7.5 sets the challenge before sending 403. RFC 6750 §3.1 uses 401 for invalid tokens.
-      const challenge = response.get('WWW-Authenticate');
-      return status(code === 403 && challenge?.startsWith('Bearer error="invalid_token"') ? 401 : code);
-    };
-    next();
-  });
+  app.post(issuerRoute(issuerConfig.credentialEndpointPath), validateCredentialRequest);
   try {
   if (maintenance?.operation === 'provision') await agent.modules.askar.provisionStore();
   else await agent.modules.askar.openStore();
