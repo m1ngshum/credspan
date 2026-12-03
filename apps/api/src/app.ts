@@ -129,7 +129,15 @@ function hasValidCredentialCharset(contentType: string) {
 
 /** Install the bounded JSON and URL-encoded body parsers and error mapper. */
 export function installBodyParsers(server: express.Express) {
-  server.post(CREDENTIAL_ENDPOINT_PATH, express.text({
+  server.post(CREDENTIAL_ENDPOINT_PATH, (request, response, next) => {
+    // Node's headers map can discard additional Content-Type field lines.
+    const contentTypes = request.headersDistinct['content-type'];
+    if (contentTypes && contentTypes.length > 1) {
+      response.status(400).json({ error: 'invalid_credential_request' });
+      return;
+    }
+    next();
+  }, express.text({
     type: 'application/json',
     limit: '32kb',
     verify(request, _response, body, encoding) {

@@ -158,6 +158,7 @@ test('JSON duplicate member detection checks top-level and proof member names', 
 
 test('credential JSON parsing boundary enforces UTF-8 and rejects repeated members while preserving limits and ignored extensions', async () => {
   const express = (await import('express')).default;
+  const { request: httpRequest } = await import('node:http');
   const { installBodyParsers } = await import('../src/app.js');
   const { validateCredentialRequest } = await import('../src/runtime.js');
   const server = express();
@@ -265,6 +266,36 @@ test('credential JSON parsing boundary enforces UTF-8 and rejects repeated membe
       const rejected = await fetch(path, { method: 'POST', headers, body: valid });
       assert.equal(rejected.status, 400, contentType);
       assert.deepEqual(await rejected.json(), { error: 'invalid_credential_request' });
+    }
+
+    const utf8ContentType = 'application/json; charset=utf-8';
+    const utf16ContentType = 'application/json; charset=utf-16';
+    for (const contentTypes of [
+      [utf8ContentType, utf16ContentType],
+      [utf16ContentType, utf8ContentType],
+      [utf8ContentType, utf8ContentType],
+    ]) {
+      // Send raw header pairs so the two Content-Type fields stay separate.
+      const rejected = await new Promise<{ status: number; body: unknown }>((resolve, reject) => {
+        const request = httpRequest(path, {
+          method: 'POST',
+          headers: [
+            'Host', new URL(origin).host,
+            'Content-Type', contentTypes[0],
+            'Content-Type', contentTypes[1],
+            'Authorization', 'Bearer synthetic-token',
+          ],
+        }, async response => {
+          const chunks: Buffer[] = [];
+          for await (const chunk of response) chunks.push(chunk);
+          resolve({ status: response.statusCode!, body: JSON.parse(Buffer.concat(chunks).toString()) });
+        });
+        request.on('error', reject);
+        request.end(valid);
+      });
+      assert.equal(rejected.status, 400, contentTypes.join(' / '));
+      assert.deepEqual(rejected.body, { error: 'invalid_credential_request' });
+      assert.equal(downstreamCalls, 0);
     }
 
     const malformedUtf8Bodies = [
