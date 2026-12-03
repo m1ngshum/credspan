@@ -13,6 +13,7 @@ import { inflateSync } from 'node:zlib';
 import { request as httpRequest, createServer as createHttpServer, type IncomingMessage } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
 import { CompactEncrypt, decodeJwt, importJWK, SignJWT, type JWK } from 'jose';
+import { createClient, getIssuanceStatus } from '@credspan/sdk';
 import { DifPresentationExchangeService, Kms, WebDidResolver, type AgentContext, type SdJwtVcApi } from '@credo-ts/core';
 import { createApplication } from '../src/app.js';
 import { readConfig } from '../src/config.js';
@@ -94,6 +95,28 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
     let credentialIds: string[] = [];
     let issuedSessionForOutage = '';
     let presentationForOutage = '';
+    await t.test('SDK preserves redirect policy on authenticated management requests', async t => {
+      const issued = await post('/api/issuance-sessions', { name: 'Synthetic Member', memberId: 'sdk-member' });
+      assert.equal(issued.status, 201);
+      const { id }: { id: string } = await issued.json();
+      for (const useCustomClient of [true, false]) {
+        await t.test(useCustomClient ? 'exported createClient' : 'generated default client', async () => {
+          const cases: Pick<RequestInit, 'redirect'>[] = [{}, { redirect: undefined }, { redirect: 'manual' }];
+          for (const redirectOptions of cases) {
+            const request: typeof fetch = (input) => {
+              assert.ok(input instanceof Request);
+              assert.equal(input.redirect, redirectOptions.redirect ?? 'error');
+              return fetch(input);
+            };
+            const connection = { baseUrl: origin, auth: apiKey, fetch: request };
+            const options = useCustomClient ? { client: createClient(connection) } : connection;
+            const { data, response } = await getIssuanceStatus({ ...options, ...redirectOptions, path: { id }, throwOnError: true });
+            assert.equal(response.status, 200);
+            assert.equal(data.id, id);
+          }
+        });
+      }
+    });
     await t.test('management auth and strict fixed profile', async () => {
       const resultUrl = `${origin}/api/roundtrips/${first.sessionId}`;
       for (const authorization of [undefined, '', apiKey, `Basic ${apiKey}`, 'Bearer ', `Bearer ${apiKey} extra`, `Bearer x${apiKey.slice(1)}`, `Bearer ${apiKey}, Bearer ${apiKey}`]) {

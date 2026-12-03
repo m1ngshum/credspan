@@ -47,6 +47,10 @@ export const createClient = (config: Config = {}): Client => {
       serializedBody: undefined as string | undefined,
     };
 
+    if (opts.redirect === undefined) {
+      opts.redirect = _config.redirect;
+    }
+
     if (opts.security) {
       await setAuthParams(opts);
     }

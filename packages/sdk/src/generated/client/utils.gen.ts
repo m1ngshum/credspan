@@ -168,6 +168,9 @@ export const buildUrl: Client['buildUrl'] = (options) =>
 
 export const mergeConfigs = (a: Config, b: Config): Config => {
   const config = { ...a, ...b };
+  if (config.redirect === undefined) {
+    config.redirect = a.redirect;
+  }
   if (config.baseUrl?.endsWith('/')) {
     config.baseUrl = config.baseUrl.substring(0, config.baseUrl.length - 1);
   }
