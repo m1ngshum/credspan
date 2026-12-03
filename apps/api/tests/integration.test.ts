@@ -719,6 +719,77 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
         assert.equal(response.status, 400);
         assert.deepEqual(await response.json(), { error: 'unsupported_grant_type' });
       }
+      const encodedValidForm = new URLSearchParams(tokenBody).toString();
+      // Unknown/inactive issuer aliases must return 404 unknown_issuer even on bad charsets or multiple Content-Type headers.
+      for (const [label, path, headers, body] of [
+        ['inactive bad charset', `/issuer/${alternate.issuerId}/ToKeN/`, { 'content-type': 'application/x-www-form-urlencoded; charset=utf-16' }, encodedValidForm],
+        ['unknown invalid percent', `/issuer/${randomUUID()}/token`, { 'content-type': 'application/x-www-form-urlencoded' }, 'grant_type=%ZZ'],
+      ] as const) {
+        const rejected = await fetch(`${origin}${path}`, { method: 'POST', headers, body });
+        assert.equal(rejected.status, 404, label);
+        assertPrivateHeaders(rejected);
+        assert.deepEqual(await rejected.json(), { error: 'unknown_issuer' }, label);
+      }
+      const inactiveMultiCt = await new Promise<{ status: number; headers: Record<string, string | string[] | undefined>; body: unknown }>((resolve, reject) => {
+        const req = httpRequest(`${origin}/issuer/${alternate.issuerId}/token`, {
+          method: 'POST',
+          headers: [
+            'Host', new URL(origin).host,
+            'Content-Type', 'application/x-www-form-urlencoded; charset=utf-8',
+            'Content-Type', 'application/x-www-form-urlencoded; charset=utf-16',
+          ],
+        }, async res => {
+          const chunks: Buffer[] = [];
+          for await (const chunk of res) chunks.push(chunk);
+          resolve({ status: res.statusCode!, headers: res.headers, body: JSON.parse(Buffer.concat(chunks).toString()) });
+        });
+        req.on('error', reject);
+        req.end(encodedValidForm);
+      });
+      assert.equal(inactiveMultiCt.status, 404);
+      assert.equal(inactiveMultiCt.headers['cache-control'], 'no-store');
+      assert.equal(inactiveMultiCt.headers['referrer-policy'], 'no-referrer');
+      assert.deepEqual(inactiveMultiCt.body, { error: 'unknown_issuer' });
+
+      // Rejected token envelopes on the active issuer must return 400 invalid_request without burning the pre-authorized grant.
+      for (const [label, headers, body] of [
+        ['iso-8859-1 charset', { 'content-type': 'application/x-www-form-urlencoded; charset=iso-8859-1' }, encodedValidForm],
+        ['utf-16 charset', { 'content-type': 'application/x-www-form-urlencoded; charset=utf-16' }, encodedValidForm],
+        ['empty charset', { 'content-type': 'application/x-www-form-urlencoded; charset=' }, encodedValidForm],
+        ['repeated charset', { 'content-type': 'application/x-www-form-urlencoded; charset=utf-8; charset=utf-8' }, encodedValidForm],
+        ['malformed content-type param', { 'content-type': 'application/x-www-form-urlencoded; foo' }, encodedValidForm],
+        ['invalid percent encoding', { 'content-type': 'application/x-www-form-urlencoded' }, `${encodedValidForm}&wallet_extension=%ZZ`],
+        ['percent invalid utf-8', { 'content-type': 'application/x-www-form-urlencoded' }, `${encodedValidForm}&wallet_extension=%C3%28`],
+        ['raw malformed utf-8 bytes', { 'content-type': 'application/x-www-form-urlencoded' }, Buffer.concat([Buffer.from(`${encodedValidForm}&wallet_extension=`), Buffer.from([0xc3, 0x28])])],
+        ['encoded duplicate pre-authorized_code', { 'content-type': 'application/x-www-form-urlencoded' }, `${encodedValidForm}&%70re-authorized_code=${encodeURIComponent(code)}`],
+        ['encoded duplicate __proto__', { 'content-type': 'application/x-www-form-urlencoded' }, `${encodedValidForm}&__proto__=one&%5F_proto__=two`],
+      ] as const) {
+        const rejected = await fetch(`${origin}${issuerPath}/token`, { method: 'POST', headers, body });
+        assert.equal(rejected.status, 400, label);
+        assertPrivateHeaders(rejected);
+        assert.deepEqual(await rejected.json(), { error: 'invalid_request' }, label);
+      }
+      const activeMultiCt = await new Promise<{ status: number; headers: Record<string, string | string[] | undefined>; body: unknown }>((resolve, reject) => {
+        const req = httpRequest(`${origin}${issuerPath}/token`, {
+          method: 'POST',
+          headers: [
+            'Host', new URL(origin).host,
+            'Content-Type', 'application/x-www-form-urlencoded; charset=utf-8',
+            'Content-Type', 'application/x-www-form-urlencoded; charset=utf-16',
+          ],
+        }, async res => {
+          const chunks: Buffer[] = [];
+          for await (const chunk of res) chunks.push(chunk);
+          resolve({ status: res.statusCode!, headers: res.headers, body: JSON.parse(Buffer.concat(chunks).toString()) });
+        });
+        req.on('error', reject);
+        req.end(encodedValidForm);
+      });
+      assert.equal(activeMultiCt.status, 400);
+      assert.equal(activeMultiCt.headers['cache-control'], 'no-store');
+      assert.equal(activeMultiCt.headers['referrer-policy'], 'no-referrer');
+      assert.deepEqual(activeMultiCt.body, { error: 'invalid_request' });
+
       assert.equal((await info(issued.id)).tokenConsumed, false);
       const responses = await Promise.all([token(issuer, code), token(issuer, code, secondPort)]);
       assert.deepEqual(responses.map(response => response.status).sort(), [200, 400]);

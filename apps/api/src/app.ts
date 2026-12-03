@@ -111,20 +111,22 @@ async function bounded<T>(work: Promise<T>, milliseconds: number): Promise<T> {
 
 const CREDENTIAL_ENDPOINT_PATH = /^\/issuer\/[^/]+\/credential\/?$/i;
 const AUTHORIZE_ENDPOINT_PATH = /^\/verifier\/[^/]+\/authorize\/?$/i;
+const TOKEN_ENDPOINT_PATH = /^\/issuer\/[^/]+\/token\/?$/i;
 
 /** Install the bounded JSON and URL-encoded body parsers and error mapper. */
 export function installBodyParsers(server: express.Express) {
-  const authorizeRawParser = express.raw({ type: () => true, limit: '32kb' });
-  const authorizeFormParser = express.raw({ type: 'application/x-www-form-urlencoded', limit: '32kb' });
-  server.post(AUTHORIZE_ENDPOINT_PATH, (request, response, next) => {
+  const rawBodyParser = express.raw({ type: () => true, limit: '32kb' });
+  const formBufferParser = express.raw({ type: 'application/x-www-form-urlencoded', limit: '32kb' });
+  const rawFormBoundary: express.RequestHandler = (request, response, next) => {
     const contentTypes = request.headersDistinct['content-type'];
     if (contentTypes && contentTypes.length > 1) {
-      // Buffer raw bytes up to 32 KiB so unknown verifiers still hit the 404 guard before active-verifier 400 checks.
-      authorizeRawParser(request, response, next);
+      // Buffer raw bytes up to 32 KiB so unknown/inactive route guards run before 400 header/form checks.
+      rawBodyParser(request, response, next);
       return;
     }
-    authorizeFormParser(request, response, next);
-  });
+    formBufferParser(request, response, next);
+  };
+  server.post([AUTHORIZE_ENDPOINT_PATH, TOKEN_ENDPOINT_PATH], rawFormBoundary);
   server.post(CREDENTIAL_ENDPOINT_PATH, (request, response, next) => {
     // Node's headers map can discard additional Content-Type field lines.
     const contentTypes = request.headersDistinct['content-type'];
@@ -165,29 +167,12 @@ export function installBodyParsers(server: express.Express) {
   }), express.urlencoded({
     extended: false,
     limit: '32kb',
-    verify(_request, response, body, encoding) {
-      // Parse the token form before qs can reinterpret delimiters or discard names.
-      const form = new Map<string, string>();
-      const decode = (value: string) => {
-        const bytes = value.replace(/\+|%([\da-f]{2})/gi, (_match, hex: string | undefined) =>
-          hex ? String.fromCharCode(Number.parseInt(hex, 16)) : ' ');
-        return encoding === 'iso-8859-1' ? bytes : Buffer.from(bytes, 'latin1').toString('utf8');
-      };
-      for (const field of body.toString('latin1').split('&')) {
-        if (!field) continue;
-        const separator = field.indexOf('=');
-        const name = decode(separator === -1 ? field : field.slice(0, separator));
-        if (form.has(name)) return;
-        form.set(name, separator === -1 ? '' : decode(field.slice(separator + 1)));
-      }
-      (response as express.Response).locals.tokenForm = form;
-    },
   }));
   server.use(((error, request, response, _next) => {
     const status = error?.type === 'entity.too.large' ? 413 : 400;
     const isPost = request.method === 'POST';
     // RFC 6749 §5.2 applies even when body parsing fails before the token handler.
-    const malformedTokenBody = status === 400 && isPost && /^\/issuer\/[^/]+\/token\/?$/i.test(request.path);
+    const malformedTokenBody = status === 400 && isPost && TOKEN_ENDPOINT_PATH.test(request.path);
     // OpenID4VCI 1.0 §8.3.1.2 covers malformed JSON, charset, and UTF-8 failures before the issuer route.
     const malformedCredentialJson = status === 400 && isPost &&
       CREDENTIAL_ENDPOINT_PATH.test(request.path) && request.is('application/json');

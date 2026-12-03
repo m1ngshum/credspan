@@ -1005,3 +1005,286 @@ test('verifier direct_post.jwt boundary enforces active verifier, UTF-8 form env
     assert.equal(downstreamCalls, validCases.length);
   } finally { await listener.close(); }
 });
+
+test('issuer token boundary enforces active issuer, strict UTF-8 Content-Type/form parsing, and existing grant/header contracts before grant lookup', async () => {
+  const { randomUUID } = await import('node:crypto');
+  const { request: httpRequest } = await import('node:http');
+  const express = (await import('express')).default;
+  const { installRequestBoundaries } = await import('../src/app.js');
+  const { installActiveIssuerGuard, validateTokenRequest, PREAUTHORIZED } = await import('../src/runtime.js');
+
+  const server = express();
+  server.disable('x-powered-by');
+  let activeIssuerId = '';
+  let downstreamCalls = 0;
+  let lastTokenBody: unknown;
+
+  const listener = await new Promise<import('node:net').AddressInfo & { close: () => Promise<void> }>(resolve => {
+    const httpServer = server.listen(0, '127.0.0.1', () => {
+      const address = httpServer.address() as import('node:net').AddressInfo;
+      installRequestBoundaries(server, {
+        publicUrl: `http://127.0.0.1:${address.port}`,
+        hosted: false,
+        port: address.port,
+        apiKey: 'm'.repeat(32),
+      });
+      installActiveIssuerGuard(server, () => activeIssuerId);
+      server.post('/issuer/:issuerId/token', validateTokenRequest, (request, response) => {
+        downstreamCalls++;
+        lastTokenBody = request.body;
+        response.status(200).json({ ok: true });
+      });
+      resolve({ ...address, close: () => new Promise(done => httpServer.close(() => done())) });
+    });
+  });
+
+  try {
+    const origin = `http://127.0.0.1:${listener.port}`;
+    const validForm = new URLSearchParams({
+      grant_type: PREAUTHORIZED,
+      'pre-authorized_code': 'synthetic-code-123',
+    }).toString();
+
+    const assertPrivate = (headers: Headers | Record<string, string | string[] | undefined>) => {
+      if (headers instanceof Headers) {
+        assert.equal(headers.get('cache-control'), 'no-store');
+        assert.equal(headers.get('referrer-policy'), 'no-referrer');
+      } else {
+        assert.equal(headers['cache-control'], 'no-store');
+        assert.equal(headers['referrer-policy'], 'no-referrer');
+      }
+    };
+
+    const sendRaw = (
+      path: string,
+      headers: string[],
+      body: string | Buffer,
+    ) => new Promise<{ status: number; headers: Record<string, string | string[] | undefined>; body: unknown }>((resolve, reject) => {
+      const req = httpRequest(`${origin}${path}`, {
+        method: 'POST',
+        headers: ['Host', new URL(origin).host, ...headers],
+      }, async res => {
+        const chunks: Buffer[] = [];
+        for await (const chunk of res) chunks.push(chunk);
+        resolve({ status: res.statusCode!, headers: res.headers, body: JSON.parse(Buffer.concat(chunks).toString()) });
+      });
+      req.on('error', reject);
+      req.end(body);
+    });
+
+    // Pre-init and unknown/inactive issuers (including case and trailing-slash aliases) return 404 unknown_issuer even on malformed envelopes.
+    for (const [path, headers, body] of [
+      ['/issuer/active-issuer/token', { 'content-type': 'application/x-www-form-urlencoded' }, 'garbage'],
+      ['/issuer/active-issuer/TOKEN/', { 'content-type': 'application/x-www-form-urlencoded; charset=utf-16' }, validForm],
+      ['/issuer/active-issuer/ToKeN/', { 'content-type': 'application/x-www-form-urlencoded; charset=iso-8859-1' }, validForm],
+      ['/issuer/active-issuer/token', { 'content-type': 'application/x-www-form-urlencoded; charset=' }, 'grant_type=%ZZ'],
+      ['/issuer/active-issuer/token', { 'content-type': 'application/x-www-form-urlencoded; foo' }, validForm],
+    ] as const) {
+      const preInit = await fetch(`${origin}${path}`, { method: 'POST', headers, body });
+      assert.equal(preInit.status, 404, path);
+      assertPrivate(preInit.headers);
+      assert.deepEqual(await preInit.json(), { error: 'unknown_issuer' });
+    }
+    const unknownMultipleCt = await sendRaw(
+      `/issuer/${randomUUID()}/ToKeN/`,
+      ['Content-Type', 'application/x-www-form-urlencoded; charset=utf-8', 'Content-Type', 'application/x-www-form-urlencoded; charset=utf-16'],
+      validForm,
+    );
+    assert.equal(unknownMultipleCt.status, 404);
+    assertPrivate(unknownMultipleCt.headers);
+    assert.deepEqual(unknownMultipleCt.body, { error: 'unknown_issuer' });
+
+    activeIssuerId = 'active-issuer';
+    for (const alias of ['token', 'TOKEN', 'token/', 'ToKeN/']) {
+      const inactive = await fetch(`${origin}/issuer/${randomUUID()}/${alias}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded; charset=utf-16' },
+        body: 'grant_type=%ZZ',
+      });
+      assert.equal(inactive.status, 404, alias);
+      assertPrivate(inactive.headers);
+      assert.deepEqual(await inactive.json(), { error: 'unknown_issuer' });
+    }
+    assert.equal(downstreamCalls, 0);
+
+    const activePath = `/issuer/${activeIssuerId}/token`;
+    const activeUrl = `${origin}${activePath}`;
+
+    // Preserve 400 invalid_request for JSON (malformed and valid) and 413 invalid_body over 32 KiB.
+    for (const body of ['{', JSON.stringify({ grant_type: PREAUTHORIZED, 'pre-authorized_code': 'synthetic-code-123' })]) {
+      const jsonRejected = await fetch(activeUrl, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body,
+      });
+      assert.equal(jsonRejected.status, 400, body);
+      assertPrivate(jsonRejected.headers);
+      assert.deepEqual(await jsonRejected.json(), { error: 'invalid_request' });
+    }
+
+    for (const [contentType, body] of [
+      ['application/x-www-form-urlencoded', `grant_type=${'a'.repeat(33 * 1024)}`],
+      ['application/json', JSON.stringify({ grant_type: 'a'.repeat(33 * 1024) })],
+    ] as const) {
+      const oversized = await fetch(activeUrl, { method: 'POST', headers: { 'content-type': contentType }, body });
+      assert.equal(oversized.status, 413, contentType);
+      assertPrivate(oversized.headers);
+      assert.deepEqual(await oversized.json(), { error: 'invalid_body' });
+    }
+    assert.equal(downstreamCalls, 0);
+
+    // Reject missing/non-urlencoded Content-Type, malformed Content-Type parameters, and empty/repeated/non-UTF-8 charsets.
+    for (const [label, contentType] of [
+      ['missing content-type', undefined],
+      ['text/plain', 'text/plain'],
+      ['iso-8859-1', 'application/x-www-form-urlencoded; charset=iso-8859-1'],
+      ['utf-16', 'application/x-www-form-urlencoded; charset=utf-16'],
+      ['utf-16le', 'application/x-www-form-urlencoded; charset=utf-16le'],
+      ['utf-32', 'application/x-www-form-urlencoded; charset=utf-32'],
+      ['unknown charset', 'application/x-www-form-urlencoded; charset=unknown-charset'],
+      ['empty charset', 'application/x-www-form-urlencoded; charset='],
+      ['empty quoted charset', 'application/x-www-form-urlencoded; charset=""'],
+      ['valueless charset', 'application/x-www-form-urlencoded; charset'],
+      ['repeated charset', 'application/x-www-form-urlencoded; charset=utf-8; CHARSET="UTF-8"'],
+      ['repeated charset utf-16', 'application/x-www-form-urlencoded; charset=utf-8; charset=utf-16'],
+      ['valueless param', 'application/x-www-form-urlencoded; foo'],
+      ['trailing chars after quote', 'application/x-www-form-urlencoded; charset="utf-8"extra'],
+      ['unclosed quote', 'application/x-www-form-urlencoded; charset="utf-8'],
+      ['comma media list', 'application/x-www-form-urlencoded; foo=1, text/plain'],
+    ] as const) {
+      const headers: Record<string, string> = contentType ? { 'content-type': contentType } : {};
+      const rejected = await fetch(activeUrl, { method: 'POST', headers, body: validForm });
+      assert.equal(rejected.status, 400, label);
+      assertPrivate(rejected.headers);
+      assert.deepEqual(await rejected.json(), { error: 'invalid_request' }, label);
+    }
+
+    // Reject multiple Content-Type field lines.
+    for (const contentTypes of [
+      ['application/x-www-form-urlencoded; charset=utf-8', 'application/x-www-form-urlencoded; charset=utf-16'],
+      ['application/x-www-form-urlencoded', 'application/x-www-form-urlencoded'],
+      ['application/json', 'application/x-www-form-urlencoded'],
+    ]) {
+      const rejected = await sendRaw(
+        activePath,
+        ['Content-Type', contentTypes[0], 'Content-Type', contentTypes[1]],
+        validForm,
+      );
+      assert.equal(rejected.status, 400, contentTypes.join(' / '));
+      assertPrivate(rejected.headers);
+      assert.deepEqual(rejected.body, { error: 'invalid_request' });
+    }
+
+    // Reject malformed UTF-8, invalid percent-encoding, duplicate parameters (including encoded equivalents and __proto__), and invalid grant/parameter rules.
+    const invalidBodies: Array<[string, string | Buffer<ArrayBuffer>]> = [
+      ['empty body', ''],
+      ['delimiter only', '&'],
+      ['missing grant_type', 'pre-authorized_code=synthetic-code-123'],
+      ['empty grant_type', 'grant_type=&pre-authorized_code=synthetic-code-123'],
+      ['invalid grant_type', 'grant_type=refresh+token&pre-authorized_code=synthetic-code-123'],
+      ['missing pre-authorized_code', `grant_type=${encodeURIComponent(PREAUTHORIZED)}`],
+      ['empty pre-authorized_code', `${validForm.replace('synthetic-code-123', '')}`],
+      ['overlong pre-authorized_code', `grant_type=${encodeURIComponent(PREAUTHORIZED)}&pre-authorized_code=${'c'.repeat(257)}`],
+      ['overlong client_id', `${validForm}&client_id=${'x'.repeat(2049)}`],
+      ['unsupported tx_code', `${validForm}&tx_code=1234`],
+      ['unsupported scope', `${validForm}&scope=membership`],
+      ['duplicate grant_type', `${validForm}&grant_type=refresh_token`],
+      ['duplicate pre-authorized_code', `${validForm}&pre-authorized_code=other`],
+      ['encoded duplicate pre-authorized_code', `${validForm}&%70re-authorized_code=other`],
+      ['duplicate client_id', `${validForm}&client_id=one&client_id=two`],
+      ['duplicate unrecognized field', `${validForm}&wallet_extension=one&wallet_extension=two`],
+      ['duplicate proto field', `${validForm}&__proto__=one&__proto__=two`],
+      ['encoded duplicate proto field', `${validForm}&__proto__=one&%5F_proto__=two`],
+      ['invalid percent hex', `${validForm}&wallet_extension=%ZZ`],
+      ['invalid percent hex in key', `${validForm}&%ZZ=1`],
+      ['truncated percent', `${validForm}&wallet_extension=%2`],
+      ['trailing percent', `${validForm}&wallet_extension=%`],
+      ['percent invalid utf8 continuation', `${validForm}&wallet_extension=%C3%28`],
+      ['percent lone 0xff', `${validForm}&wallet_extension=%FF`],
+      ['percent overlong', `${validForm}&wallet_extension=%C0%AF`],
+      ['percent surrogate', `${validForm}&wallet_extension=%ED%A0%80`],
+      ['percent invalid utf8 in key', `${validForm}&%C3%28=1`],
+      ['raw invalid continuation', Buffer.concat([Buffer.from(`${validForm}&wallet_extension=`), Buffer.from([0xc3, 0x28])])],
+      ['raw lone 0xff', Buffer.concat([Buffer.from(`${validForm}&wallet_extension=`), Buffer.from([0xff])])],
+      ['raw overlong', Buffer.concat([Buffer.from(`${validForm}&wallet_extension=`), Buffer.from([0xc0, 0xaf])])],
+      ['raw utf-8 surrogate', Buffer.concat([Buffer.from(`${validForm}&wallet_extension=`), Buffer.from([0xed, 0xa0, 0x80])])],
+      ['raw utf-16le bytes', Buffer.from(validForm, 'utf16le')],
+    ];
+    for (const [label, body] of invalidBodies) {
+      const rejected = await fetch(activeUrl, {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body,
+      });
+      assert.equal(rejected.status, 400, label);
+      assertPrivate(rejected.headers);
+      assert.deepEqual(await rejected.json(), { error: 'invalid_request' }, label);
+    }
+
+    // Reject forbidden auth/DPoP/client-attestation headers on active issuer.
+    for (const headerName of ['authorization', 'dpop', 'oauth-client-attestation', 'oauth-client-attestation-pop']) {
+      const rejected = await fetch(activeUrl, {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded', [headerName]: 'unsupported' },
+        body: validForm,
+      });
+      assert.equal(rejected.status, 400, headerName);
+      assertPrivate(rejected.headers);
+      assert.deepEqual(await rejected.json(), { error: 'invalid_request' }, headerName);
+    }
+
+    // Preserve 400 unsupported_grant_type for valid non-pre-authorized grant types.
+    for (const grantType of ['refresh_token', 'authorization_code', 'urn:example:extension-grant']) {
+      const rejected = await fetch(activeUrl, {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ grant_type: grantType }),
+      });
+      assert.equal(rejected.status, 400, grantType);
+      assertPrivate(rejected.headers);
+      assert.deepEqual(await rejected.json(), { error: 'unsupported_grant_type' }, grantType);
+    }
+    assert.equal(downstreamCalls, 0);
+
+    // Accept valid omitted or UTF-8 Content-Type, optional client_id, valueless unsupported params, and ignored single unrecognized params.
+    const validCases: Array<[string, string, string, Record<string, string>]> = [
+      [
+        activePath,
+        'application/x-www-form-urlencoded',
+        validForm,
+        { grant_type: PREAUTHORIZED, 'pre-authorized_code': 'synthetic-code-123' },
+      ],
+      [
+        `/issuer/${activeIssuerId}/TOKEN/`,
+        'application/x-www-form-urlencoded; charset=utf-8',
+        `${validForm}&client_id=wallet-caf%C3%A9&wallet_extension=example`,
+        { grant_type: PREAUTHORIZED, 'pre-authorized_code': 'synthetic-code-123', client_id: 'wallet-café' },
+      ],
+      [
+        `/issuer/${activeIssuerId}/ToKeN/`,
+        'application/x-www-form-urlencoded; CHARSET="Utf-8"',
+        `${validForm}&client_id=&scope&__proto__=ignored`,
+        { grant_type: PREAUTHORIZED, 'pre-authorized_code': 'synthetic-code-123' },
+      ],
+      [
+        activePath,
+        'application/x-www-form-urlencoded; extension="example; charset=utf-16"; charset=utf-8',
+        validForm,
+        { grant_type: PREAUTHORIZED, 'pre-authorized_code': 'synthetic-code-123' },
+      ],
+    ];
+    for (const [path, contentType, body, expectedBody] of validCases) {
+      const accepted = await fetch(`${origin}${path}`, {
+        method: 'POST',
+        headers: { 'content-type': contentType },
+        body,
+      });
+      assert.equal(accepted.status, 200, `${path} ${contentType}`);
+      assertPrivate(accepted.headers);
+      assert.deepEqual(await accepted.json(), { ok: true });
+      assert.deepEqual(lastTokenBody, expectedBody);
+      assert.equal(Object.hasOwn(lastTokenBody as object, '__proto__'), false);
+    }
+    assert.equal(downstreamCalls, validCases.length);
+  } finally { await listener.close(); }
+});
