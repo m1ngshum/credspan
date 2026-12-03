@@ -425,3 +425,61 @@ test('management Bearer guard runs after host, origin, and maintenance checks an
     assert.deepEqual(await badToken.json(), { error: 'invalid_request' });
   } finally { await listener.close(); }
 });
+
+test('status-list request boundary sets Cache-Control: no-store across 200, 404, generation 503, and fenced 503', async () => {
+  const express = (await import('express')).default;
+  const { installRequestBoundaries } = await import('../src/app.js');
+  const { installStatusListRoute } = await import('../src/runtime.js');
+  const server = express();
+  server.disable('x-powered-by');
+  let fenced = false;
+  let activeCohort = 'active-cohort';
+  let statusToken = async () => 'synthetic-status-list';
+  let policy: { statusToken: () => Promise<string> } | undefined = { statusToken: () => statusToken() };
+
+  const listener = await new Promise<import('node:net').AddressInfo & { close: () => Promise<void> }>(resolve => {
+    const httpServer = server.listen(0, '127.0.0.1', () => {
+      const address = httpServer.address() as import('node:net').AddressInfo;
+      installRequestBoundaries(server, {
+        publicUrl: `http://127.0.0.1:${address.port}`,
+        hosted: false,
+        port: address.port,
+        apiKey: 'm'.repeat(32),
+      }, () => { if (fenced) throw Error('fenced'); });
+      installStatusListRoute(server, () => ({ activeCohort, policy }));
+      resolve({ ...address, close: () => new Promise(done => httpServer.close(() => done())) });
+    });
+  });
+
+  try {
+    const origin = `http://127.0.0.1:${listener.port}`;
+
+    const ok = await fetch(`${origin}/status-lists/${activeCohort}`);
+    assert.equal(ok.status, 200);
+    assert.equal(ok.headers.get('cache-control'), 'no-store');
+    assert.equal(ok.headers.get('content-type')?.split(';')[0], 'application/statuslist+jwt');
+    assert.equal(await ok.text(), 'synthetic-status-list');
+
+    const unknown = await fetch(`${origin}/status-lists/unknown-cohort`);
+    assert.equal(unknown.status, 404);
+    assert.equal(unknown.headers.get('cache-control'), 'no-store');
+    assert.deepEqual(await unknown.json(), { error: 'unknown_cohort' });
+
+    const originalToken = statusToken;
+    statusToken = async () => { throw Error('synthetic generation failure'); };
+    try {
+      const failed = await fetch(`${origin}/status-lists/${activeCohort}`);
+      assert.equal(failed.status, 503);
+      assert.equal(failed.headers.get('cache-control'), 'no-store');
+      assert.deepEqual(await failed.json(), { error: 'status_unavailable' });
+    } finally { statusToken = originalToken; }
+
+    fenced = true;
+    try {
+      const fencedResponse = await fetch(`${origin}/status-lists/${activeCohort}`);
+      assert.equal(fencedResponse.status, 503);
+      assert.equal(fencedResponse.headers.get('cache-control'), 'no-store');
+      assert.deepEqual(await fencedResponse.json(), { error: 'deployment_fenced' });
+    } finally { fenced = false; }
+  } finally { await listener.close(); }
+});
