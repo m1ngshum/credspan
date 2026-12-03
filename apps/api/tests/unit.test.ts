@@ -559,3 +559,97 @@ test('active issuer guard restricts canonical discovery routes and issuer aliase
     }
   } finally { await listener.close(); }
 });
+
+test('roundtrip status reads return 200 for active-verifier sessions and 404 for unknown or inactive-verifier sessions', async () => {
+  const { randomUUID } = await import('node:crypto');
+  const express = (await import('express')).default;
+  const { Module } = await import('@nestjs/common');
+  const { NestFactory } = await import('@nestjs/core');
+  const { ExpressAdapter } = await import('@nestjs/platform-express');
+  const { RecordNotFoundError } = await import('@credo-ts/core');
+  const { installRequestBoundaries } = await import('../src/app.js');
+  const { SandboxController } = await import('../src/controller.js');
+  const { getActiveVerificationSession } = await import('../src/runtime.js');
+
+  const activeVerifierId = 'active-verifier';
+  const activeSessionId = randomUUID();
+  const inactiveSessionId = randomUUID();
+  const unknownSessionId = randomUUID();
+  const outageSessionId = randomUUID();
+  const sessions = new Map<string, { id: string; verifierId: string; state: string; openId4VpVersion: string }>([
+    [activeSessionId, { id: activeSessionId, verifierId: activeVerifierId, state: 'ResponseVerified', openId4VpVersion: 'v1' }],
+    [inactiveSessionId, { id: inactiveSessionId, verifierId: 'retired-verifier', state: 'ResponseVerified', openId4VpVersion: 'v1' }],
+  ]);
+  const verifierApi = {
+    async getVerificationSessionById(id: string) {
+      if (id === outageSessionId) throw Error('storage unavailable');
+      const session = sessions.get(id);
+      if (!session) throw new RecordNotFoundError('Unknown presentation', { recordType: 'VerificationSession' });
+      return session;
+    },
+  };
+
+  await assert.rejects(getActiveVerificationSession(verifierApi, '', activeSessionId), RecordNotFoundError);
+  await assert.rejects(getActiveVerificationSession(verifierApi, activeVerifierId, inactiveSessionId), RecordNotFoundError);
+  assert.equal((await getActiveVerificationSession(verifierApi, activeVerifierId, activeSessionId)).id, activeSessionId);
+
+  const apiKey = 'm'.repeat(32);
+  const server = express();
+  server.disable('x-powered-by');
+  const port = await new Promise<number>(resolve => {
+    const serverProbe = server.listen(0, '127.0.0.1', () => {
+      const address = serverProbe.address() as import('node:net').AddressInfo;
+      serverProbe.close(() => resolve(address.port));
+    });
+  });
+  installRequestBoundaries(server, {
+    publicUrl: `http://127.0.0.1:${port}`,
+    hosted: false,
+    port,
+    apiKey,
+  });
+  @Module({})
+  class TestModule {}
+  const app = await NestFactory.create(
+    {
+      module: TestModule,
+      controllers: [SandboxController],
+      providers: [{
+        provide: 'RUNTIME',
+        useValue: {
+          async status(id: string) {
+            const session = await getActiveVerificationSession(verifierApi, activeVerifierId, id);
+            return { cryptographicState: session.state, version: session.openId4VpVersion };
+          },
+        },
+      }],
+    },
+    new ExpressAdapter(server),
+    { bodyParser: false, logger: false },
+  );
+  await app.init();
+  const httpServer = await app.listen(port, '127.0.0.1');
+
+  try {
+    const origin = `http://127.0.0.1:${port}`;
+    const headers = { authorization: `Bearer ${apiKey}` };
+
+    const active = await fetch(`${origin}/api/roundtrips/${activeSessionId}`, { headers });
+    assert.equal(active.status, 200);
+    assert.deepEqual(await active.json(), { cryptographicState: 'ResponseVerified', version: 'v1' });
+
+    for (const id of [inactiveSessionId, unknownSessionId]) {
+      const missing = await fetch(`${origin}/api/roundtrips/${id}`, { headers });
+      assert.equal(missing.status, 404, id);
+    }
+
+    const unavailable = await fetch(`${origin}/api/roundtrips/${outageSessionId}`, { headers });
+    assert.equal(unavailable.status, 503);
+
+    const invalid = await fetch(`${origin}/api/roundtrips/not-a-uuid`, { headers });
+    assert.equal(invalid.status, 400);
+  } finally {
+    await app.close();
+    if (httpServer.listening) await new Promise<void>(done => httpServer.close(() => done()));
+  }
+});

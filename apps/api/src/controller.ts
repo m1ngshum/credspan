@@ -84,8 +84,11 @@ export class SandboxController {
   }
   @ApiExcludeEndpoint()
   @Get('roundtrips/:id')
-  status(@Param('id') id: string) {
+  async status(@Param('id') id: string) {
     if (!/^[a-f0-9-]{36}$/.test(id)) throw new BadRequestException('Invalid session');
-    return this.runtime.status(id);
+    try { return await this.runtime.status(id); } catch (error) {
+      if (error instanceof RecordNotFoundError) throw new NotFoundException('Unknown presentation');
+      throw new ServiceUnavailableException('Presentation status unavailable');
+    }
   }
 }
