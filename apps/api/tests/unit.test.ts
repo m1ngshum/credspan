@@ -223,6 +223,7 @@ test('credential JSON parsing boundary enforces UTF-8 and rejects repeated membe
       ['application/json; charset=UTF-8', Buffer.from(valid, 'utf8')],
       ['application/json; CHARSET="Utf-8"', Buffer.from(valid, 'utf8')],
       ['application/json; extension="example; charset=utf-16"; charset=utf-8', Buffer.from(valid, 'utf8')],
+      ['application/json; extension="a, b"; charset="utf-8" ; foo=1', Buffer.from(valid, 'utf8')],
       ['application/json', Buffer.from('\uFEFF' + valid, 'utf8')],
       ['application/json; charset=utf-8', Buffer.from('\uFEFF' + valid, 'utf8')],
     ] as const;
@@ -259,7 +260,18 @@ test('credential JSON parsing boundary enforces UTF-8 and rejects repeated membe
     for (const contentType of [
       'application/json; charset=utf-8; charset=utf-16',
       'application/json; charset=utf-16; charset=utf-8',
+      'application/json; charset=',
       'application/json; charset=""',
+      'application/json; charset',
+      'application/json; charset=utf-8; charset',
+      'application/json; charset; charset=utf-8',
+      'application/json; foo=1; charset',
+      'application/json; foo',
+      'application/json; charset="utf-8"extra',
+      'application/json; foo="bar; charset=utf-8',
+      'application/json; charset="utf-8',
+      'application/json; foo=1, text/plain',
+      'application/json; charset=utf-8, text/plain',
       'application/json; charset=utf-8; CHARSET="UTF-8"',
     ]) {
       const headers = { 'content-type': contentType, authorization: 'Bearer synthetic-token' };
@@ -267,6 +279,7 @@ test('credential JSON parsing boundary enforces UTF-8 and rejects repeated membe
       assert.equal(rejected.status, 400, contentType);
       assert.deepEqual(await rejected.json(), { error: 'invalid_credential_request' });
     }
+    assert.equal(downstreamCalls, 0);
 
     const utf8ContentType = 'application/json; charset=utf-8';
     const utf16ContentType = 'application/json; charset=utf-16';
