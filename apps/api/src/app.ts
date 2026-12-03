@@ -1,4 +1,5 @@
 import 'reflect-metadata';
+import { isUtf8 } from 'node:buffer';
 import { timingSafeEqual } from 'node:crypto';
 import express from 'express';
 import { Module } from '@nestjs/common';
@@ -114,14 +115,98 @@ async function bounded<T>(work: Promise<T>, milliseconds: number): Promise<T> {
 
 const CREDENTIAL_ENDPOINT_PATH = /^\/issuer\/[^/]+\/credential\/?$/i;
 
+const TOKEN_CHAR_REGEXP = /^[!#$%&'*+.^_`|~0-9A-Za-z-]$/;
+
+function skipHeaderOws(value: string, index: number) {
+  while (index < value.length) {
+    const code = value.charCodeAt(index);
+    if (code !== 0x20 && code !== 0x09) break;
+    index++;
+  }
+  return index;
+}
+
+function isHeaderTextByte(code: number) {
+  return code === 0x09 || (code >= 0x20 && code <= 0x7e) || (code >= 0x80 && code <= 0xff);
+}
+
+function hasValidCredentialCharset(contentType: string) {
+  let index = contentType.indexOf(';');
+  if (index === -1) return true;
+  let seenCharset = false;
+  while (index < contentType.length) {
+    if (contentType.charCodeAt(index) !== 0x3b) return false;
+    index = skipHeaderOws(contentType, index + 1);
+    if (index >= contentType.length) break;
+    if (contentType.charCodeAt(index) === 0x3b) continue;
+
+    const nameStart = index;
+    while (index < contentType.length && TOKEN_CHAR_REGEXP.test(contentType[index])) index++;
+    if (index === nameStart) return false;
+    const name = contentType.slice(nameStart, index).toLowerCase();
+
+    index = skipHeaderOws(contentType, index);
+    if (contentType.charCodeAt(index) !== 0x3d) return false;
+    index = skipHeaderOws(contentType, index + 1);
+    if (index >= contentType.length) return false;
+
+    let value = '';
+    if (contentType.charCodeAt(index) === 0x22) {
+      index++;
+      let closed = false;
+      while (index < contentType.length) {
+        const code = contentType.charCodeAt(index++);
+        if (code === 0x22) {
+          closed = true;
+          break;
+        }
+        if (code === 0x5c) {
+          if (index >= contentType.length) return false;
+          const escaped = contentType.charCodeAt(index++);
+          if (!isHeaderTextByte(escaped)) return false;
+          value += String.fromCharCode(escaped);
+          continue;
+        }
+        if (!isHeaderTextByte(code)) return false;
+        value += String.fromCharCode(code);
+      }
+      if (!closed) return false;
+    } else {
+      const valueStart = index;
+      while (index < contentType.length && TOKEN_CHAR_REGEXP.test(contentType[index])) index++;
+      if (index === valueStart) return false;
+      value = contentType.slice(valueStart, index);
+    }
+
+    index = skipHeaderOws(contentType, index);
+    if (index < contentType.length && contentType.charCodeAt(index) !== 0x3b) return false;
+
+    if (name === 'charset') {
+      if (seenCharset || value.toLowerCase() !== 'utf-8') return false;
+      seenCharset = true;
+    }
+  }
+  return true;
+}
+
 /** Install the bounded JSON and URL-encoded body parsers and error mapper. */
 export function installBodyParsers(server: express.Express) {
-  server.post(CREDENTIAL_ENDPOINT_PATH, express.text({
+  server.post(CREDENTIAL_ENDPOINT_PATH, (request, response, next) => {
+    // Node's headers map can discard additional Content-Type field lines.
+    const contentTypes = request.headersDistinct['content-type'];
+    if (contentTypes && contentTypes.length > 1) {
+      response.status(400).json({ error: 'invalid_credential_request' });
+      return;
+    }
+    next();
+  }, express.text({
     type: 'application/json',
     limit: '32kb',
-    verify(_request, _response, _body, encoding) {
-      // Keep the JSON parser's UTF charset restriction and let Express decode once.
-      if (!encoding.startsWith('utf-')) throw new Error('Unsupported JSON charset');
+    verify(request, _response, body, encoding) {
+      // Express resolves one encoding, so inspect the original header for invalid parameters or charsets.
+      if (encoding !== 'utf-8' || !hasValidCredentialCharset(request.headers['content-type'] ?? '') || !isUtf8(body)) {
+        throw new Error('Invalid UTF-8 JSON');
+      }
     },
   }), (request, response, next) => {
     const text = request.body;
@@ -169,8 +254,8 @@ export function installBodyParsers(server: express.Express) {
     const isPost = request.method === 'POST';
     // RFC 6749 §5.2 applies even when body parsing fails before the token handler.
     const malformedTokenBody = status === 400 && isPost && /^\/issuer\/[^/]+\/token\/?$/i.test(request.path);
-    // OpenID4VCI 1.0 §8.3.1.2 also covers malformed JSON rejected before the issuer route.
-    const malformedCredentialJson = error?.type === 'entity.parse.failed' && isPost &&
+    // OpenID4VCI 1.0 §8.3.1.2 covers malformed JSON, charset, and UTF-8 failures before the issuer route.
+    const malformedCredentialJson = status === 400 && isPost &&
       CREDENTIAL_ENDPOINT_PATH.test(request.path) && request.is('application/json');
     response.status(status).json({
       error: malformedTokenBody ? 'invalid_request' : malformedCredentialJson ? 'invalid_credential_request' : 'invalid_body',

@@ -156,8 +156,9 @@ test('JSON duplicate member detection checks top-level and proof member names', 
   ]) assert.equal(hasDuplicateJsonMembers(unique), false, unique);
 });
 
-test('credential JSON parsing boundary rejects repeated members while preserving limits and ignored extensions', async () => {
+test('credential JSON parsing boundary enforces UTF-8 and rejects repeated members while preserving limits and ignored extensions', async () => {
   const express = (await import('express')).default;
+  const { request: httpRequest } = await import('node:http');
   const { installBodyParsers } = await import('../src/app.js');
   const { validateCredentialRequest } = await import('../src/runtime.js');
   const server = express();
@@ -181,6 +182,7 @@ test('credential JSON parsing boundary rejects repeated members while preserving
     for (const [path, body, contentType] of [
       ['/issuer/active/credential', '{"credential_configuration_id":"membership","credential_configuration_id":"membership","proofs":{"jwt":["p"]}}', 'application/json'],
       ['/issuer/active/credential', '{"credential_configuration_id":"membership","\\u0063redential_configuration_id":"other","proofs":{"jwt":["p"]}}', 'application/json'],
+      ['/issuer/active/credential', '{"credential_configuration_id":"membership","proofs":{"jwt":["p"]},"café":1,"caf\\u00e9":2}', 'application/json; charset=utf-8'],
       ['/issuer/active/credential', '{"credential_configuration_id":"membership","proofs":{"jwt":["p"]},"proofs":{"jwt":["q"]}}', 'application/json'],
       ['/issuer/active/credential', '{"credential_configuration_id":"membership","proofs":{"jwt":["p"],"jwt":["q"]}}', 'application/json'],
       ['/issuer/active/credential', '{"credential_configuration_id":"membership","proofs":{"jwt":["p"]},"wallet_extension":1,"wallet_extension":2}', 'application/json'],
@@ -208,48 +210,134 @@ test('credential JSON parsing boundary rejects repeated members while preserving
 
     const path = `${origin}/issuer/active/credential`;
     const repeated = '{"credential_configuration_id":"membership","credential_configuration_id":"membership","proofs":{"jwt":["p"]}}';
-    const valid = '{"credential_configuration_id":"membership","proofs":{"jwt":["synthetic-proof"]},"wallet_extension":{"version":1,"version":2},"other_extension":[{"version":3,"version":4}]}';
+    const valid = '{"credential_configuration_id":"membership","proofs":{"jwt":["synthetic-proof"]},"wallet_extension":{"label":"café 🚀","version":1,"version":2},"other_extension":[{"version":3,"version":4}]}';
     const utf32 = (text: string) => {
       const codePoints = Array.from(text, char => char.codePointAt(0)!);
       const buffer = Buffer.alloc(4 * codePoints.length);
       codePoints.forEach((codePoint, index) => buffer.writeUInt32LE(codePoint, 4 * index));
       return buffer;
     };
-    const encodings = [
-      ['utf-8', (text: string) => Buffer.from(text, 'utf8')],
-      ['utf-8', (text: string) => Buffer.from('\uFEFF' + text, 'utf8')],
-      ['utf-16', (text: string) => Buffer.from(text, 'utf16le')],
-      ['utf-16', (text: string) => Buffer.from(text, 'utf16le').swap16()],
-      ['utf-16', (text: string) => Buffer.from('\uFEFF' + text, 'utf16le').swap16()],
-      ['utf-16be', (text: string) => Buffer.from('\uFEFF' + text, 'utf16le').swap16()],
-      ['utf-32', utf32],
-      ['utf-32', (text: string) => utf32(text).swap32()],
+    const validUtf8Cases = [
+      ['application/json', Buffer.from(valid, 'utf8')],
+      ['application/json; charset=utf-8', Buffer.from(valid, 'utf8')],
+      ['application/json; charset=UTF-8', Buffer.from(valid, 'utf8')],
+      ['application/json; CHARSET="Utf-8"', Buffer.from(valid, 'utf8')],
+      ['application/json; extension="example; charset=utf-16"; charset=utf-8', Buffer.from(valid, 'utf8')],
+      ['application/json; extension="a, b"; charset="utf-8" ; foo=1', Buffer.from(valid, 'utf8')],
+      ['application/json', Buffer.from('\uFEFF' + valid, 'utf8')],
+      ['application/json; charset=utf-8', Buffer.from('\uFEFF' + valid, 'utf8')],
     ] as const;
-    for (const [charset, encode] of encodings) {
+
+    for (const [contentType] of validUtf8Cases) {
+      for (const body of [Buffer.from(repeated, 'utf8'), Buffer.from('\uFEFF' + repeated, 'utf8')]) {
+        const headers = { 'content-type': contentType, authorization: 'Bearer synthetic-token' };
+        const rejected = await fetch(path, { method: 'POST', headers, body });
+        assert.equal(rejected.status, 400, contentType);
+        assert.deepEqual(await rejected.json(), { error: 'invalid_credential_request' });
+      }
+    }
+
+    const conflictingCharsets = [
+      ['utf-16', Buffer.from(valid, 'utf16le')],
+      ['utf-16', Buffer.from(valid, 'utf16le').swap16()],
+      ['utf-16', Buffer.from('\uFEFF' + valid, 'utf16le').swap16()],
+      ['utf-16le', Buffer.from(valid, 'utf16le')],
+      ['utf-16be', Buffer.from('\uFEFF' + valid, 'utf16le').swap16()],
+      ['utf-32', utf32(valid)],
+      ['utf-32', utf32(valid).swap32()],
+      ['utf-16', Buffer.from(valid, 'utf8')],
+      ['utf-32', Buffer.from(valid, 'utf8')],
+      ['iso-8859-1', Buffer.from(valid, 'utf8')],
+      ['unknown-charset', Buffer.from(valid, 'utf8')],
+    ] as const;
+    for (const [charset, body] of conflictingCharsets) {
       const headers = { 'content-type': `application/json; charset=${charset}`, authorization: 'Bearer synthetic-token' };
-      const rejected = await fetch(path, { method: 'POST', headers, body: encode(repeated) });
+      const rejected = await fetch(path, { method: 'POST', headers, body });
       assert.equal(rejected.status, 400, charset);
+      assert.deepEqual(await rejected.json(), { error: 'invalid_credential_request' });
+    }
+
+    for (const contentType of [
+      'application/json; charset=utf-8; charset=utf-16',
+      'application/json; charset=utf-16; charset=utf-8',
+      'application/json; charset=',
+      'application/json; charset=""',
+      'application/json; charset',
+      'application/json; charset=utf-8; charset',
+      'application/json; charset; charset=utf-8',
+      'application/json; foo=1; charset',
+      'application/json; foo',
+      'application/json; charset="utf-8"extra',
+      'application/json; foo="bar; charset=utf-8',
+      'application/json; charset="utf-8',
+      'application/json; foo=1, text/plain',
+      'application/json; charset=utf-8, text/plain',
+      'application/json; charset=utf-8; CHARSET="UTF-8"',
+    ]) {
+      const headers = { 'content-type': contentType, authorization: 'Bearer synthetic-token' };
+      const rejected = await fetch(path, { method: 'POST', headers, body: valid });
+      assert.equal(rejected.status, 400, contentType);
       assert.deepEqual(await rejected.json(), { error: 'invalid_credential_request' });
     }
     assert.equal(downstreamCalls, 0);
 
-    for (const [charset, encode] of encodings) {
-      const headers = { 'content-type': `application/json; charset=${charset}`, authorization: 'Bearer synthetic-token' };
-      const accepted = await fetch(path, { method: 'POST', headers, body: encode(valid) });
-      assert.equal(accepted.status, 200, charset);
+    const utf8ContentType = 'application/json; charset=utf-8';
+    const utf16ContentType = 'application/json; charset=utf-16';
+    for (const contentTypes of [
+      [utf8ContentType, utf16ContentType],
+      [utf16ContentType, utf8ContentType],
+      [utf8ContentType, utf8ContentType],
+    ]) {
+      // Send raw header pairs so the two Content-Type fields stay separate.
+      const rejected = await new Promise<{ status: number; body: unknown }>((resolve, reject) => {
+        const request = httpRequest(path, {
+          method: 'POST',
+          headers: [
+            'Host', new URL(origin).host,
+            'Content-Type', contentTypes[0],
+            'Content-Type', contentTypes[1],
+            'Authorization', 'Bearer synthetic-token',
+          ],
+        }, async response => {
+          const chunks: Buffer[] = [];
+          for await (const chunk of response) chunks.push(chunk);
+          resolve({ status: response.statusCode!, body: JSON.parse(Buffer.concat(chunks).toString()) });
+        });
+        request.on('error', reject);
+        request.end(valid);
+      });
+      assert.equal(rejected.status, 400, contentTypes.join(' / '));
+      assert.deepEqual(rejected.body, { error: 'invalid_credential_request' });
+      assert.equal(downstreamCalls, 0);
+    }
+
+    const malformedUtf8Bodies = [
+      ['invalid continuation', Buffer.concat([Buffer.from('{"credential_configuration_id":"membership","proofs":{"jwt":["synthetic-proof"]},"wallet_extension":{"label":"'), Buffer.from([0xc3, 0x28]), Buffer.from('"}}')])],
+      ['lone 0xff byte', Buffer.concat([Buffer.from('{"credential_configuration_id":"membership","proofs":{"jwt":["synthetic-proof"]},"wallet_extension":{"label":"'), Buffer.from([0xff]), Buffer.from('"}}')])],
+      ['overlong sequence', Buffer.concat([Buffer.from('{"credential_configuration_id":"membership","proofs":{"jwt":["synthetic-proof"]},"wallet_extension":{"label":"'), Buffer.from([0xc0, 0xaf]), Buffer.from('"}}')])],
+      ['utf-8 surrogate', Buffer.concat([Buffer.from('{"credential_configuration_id":"membership","proofs":{"jwt":["synthetic-proof"]},"wallet_extension":{"label":"'), Buffer.from([0xed, 0xa0, 0x80]), Buffer.from('"}}')])],
+      ['utf-16le bom without charset', Buffer.from('\uFEFF' + valid, 'utf16le')],
+      ['utf-16le without charset', Buffer.from(valid, 'utf16le')],
+      ['utf-32le without charset', utf32(valid)],
+    ] as const;
+    for (const contentType of ['application/json', 'application/json; charset=utf-8']) {
+      for (const [label, body] of malformedUtf8Bodies) {
+        const headers = { 'content-type': contentType, authorization: 'Bearer synthetic-token' };
+        const rejected = await fetch(path, { method: 'POST', headers, body });
+        assert.equal(rejected.status, 400, `${contentType} ${label}`);
+        assert.deepEqual(await rejected.json(), { error: 'invalid_credential_request' });
+      }
+    }
+    assert.equal(downstreamCalls, 0);
+
+    for (const [contentType, body] of validUtf8Cases) {
+      const headers = { 'content-type': contentType, authorization: 'Bearer synthetic-token' };
+      const accepted = await fetch(path, { method: 'POST', headers, body });
+      assert.equal(accepted.status, 200, contentType);
       await accepted.json();
       assert.deepEqual(lastBody, { credential_configuration_id: 'membership', proofs: { jwt: ['synthetic-proof'] } });
     }
-    assert.equal(downstreamCalls, encodings.length);
-
-    const unsupported = await fetch(path, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json; charset=iso-8859-1', authorization: 'Bearer synthetic-token' },
-      body: valid,
-    });
-    assert.equal(unsupported.status, 400);
-    assert.deepEqual(await unsupported.json(), { error: 'invalid_body' });
-    assert.equal(downstreamCalls, encodings.length);
+    assert.equal(downstreamCalls, validUtf8Cases.length);
 
     const unrelated = await fetch(`${origin}/api/other`, {
       method: 'POST',

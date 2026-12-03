@@ -169,18 +169,45 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
       assert.deepEqual(await oversizedManagement.json(), { error: 'invalid_body' });
       for (const body of [{ version: 'v1.draft21' }, { presentationExchange: {} }, { format: 'jwt_vc_json' }, { name: 'real subject' }, []]) assert.equal((await post('/api/roundtrips', body)).status, 400);
     });
-    await t.test('credential endpoint requires JSON for unencrypted requests', async () => {
+    await t.test('credential endpoint requires UTF-8 JSON for unencrypted requests', async () => {
       const path = `/issuer/${application!.runtime.identity.issuerId}/credential`;
       const body = { credential_configuration_id: 'membership' };
+      const nonAsciiText = JSON.stringify({ ...body, wallet_extension: { label: 'café 🚀' } });
       const form = await fetch(origin + path, { method: 'POST', body: new URLSearchParams(body) });
       assert.equal(form.status, 400);
       assertPrivateHeaders(form);
       assert.deepEqual(await form.json(), { error: 'invalid_credential_request' });
 
-      const json = await post(path, body, { 'content-type': 'application/json; charset=utf-8' });
-      assert.equal(json.status, 400);
-      assertPrivateHeaders(json);
-      assert.deepEqual(await json.json(), { error: 'invalid_proof' });
+      for (const [contentType, rawBody] of [
+        ['application/json', Buffer.from(nonAsciiText, 'utf8')],
+        ['application/json; charset=utf-8', Buffer.from(nonAsciiText, 'utf8')],
+        ['application/json; charset=UTF-8', Buffer.from(nonAsciiText, 'utf8')],
+        ['application/json', Buffer.from('\uFEFF' + nonAsciiText, 'utf8')],
+        ['application/json; charset=utf-8', Buffer.from('\uFEFF' + nonAsciiText, 'utf8')],
+      ] as const) {
+        const json = await fetch(origin + path, { method: 'POST', headers: { 'content-type': contentType }, body: rawBody });
+        assert.equal(json.status, 400, contentType);
+        assertPrivateHeaders(json);
+        assert.deepEqual(await json.json(), { error: 'invalid_proof' });
+      }
+
+      const malformedUtf8 = Buffer.concat([
+        Buffer.from('{"credential_configuration_id":"membership","wallet_extension":{"label":"'),
+        Buffer.from([0xc3, 0x28]),
+        Buffer.from('"}}'),
+      ]);
+      for (const [contentType, rawBody] of [
+        ['application/json; charset=utf-16', Buffer.from(nonAsciiText, 'utf16le')],
+        ['application/json; charset=utf-32', Buffer.from(JSON.stringify(body), 'utf8')],
+        ['application/json; charset=iso-8859-1', Buffer.from(JSON.stringify(body), 'utf8')],
+        ['application/json', malformedUtf8],
+        ['application/json; charset=utf-8', malformedUtf8],
+      ] as const) {
+        const rejected = await fetch(origin + path, { method: 'POST', headers: { 'content-type': contentType }, body: rawBody });
+        assert.equal(rejected.status, 400, contentType);
+        assertPrivateHeaders(rejected);
+        assert.deepEqual(await rejected.json(), { error: 'invalid_credential_request' });
+      }
     });
     await t.test('credential endpoint ignores unrecognized request members', async () => {
       const path = `/issuer/${application!.runtime.identity.issuerId}/credential`;
