@@ -18,7 +18,7 @@ import { DifPresentationExchangeService, Kms, WebDidResolver, type AgentContext,
 import { createApplication } from '../src/app.js';
 import { readConfig } from '../src/config.js';
 import { OpenId4VcIssuerService, OpenId4VpVerifierService, OpenId4VcIssuanceSessionRepository, OpenId4VcVerificationSessionRepository } from '@credo-ts/openid4vc';
-import { claimVerification, IDENTITY_RECORD, PREAUTHORIZED } from '../src/runtime.js';
+import { claimVerification, DCQL, IDENTITY_RECORD, PREAUTHORIZED } from '../src/runtime.js';
 
 const exec = promisify(execFile);
 const PG = 'postgres:18.6@sha256:e3d24f6906d0760bf4da0dae872415391ededefad23fd471c47dc53b0ddf3c42';
@@ -1102,11 +1102,28 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
       assert.deepEqual((await agent.genericRecords.findById(IDENTITY_RECORD))?.content, record.content);
       assert.equal((await agent.dids.getCreatedDids({ method: 'key' })).length, didCount);
     });
+    await t.test('roundtrip status reads are scoped to the active verifier', async () => {
+      const activeFlow = await create();
+      const activeStatus = await fetch(`${origin}/api/roundtrips/${activeFlow.sessionId}`, { headers: management });
+      assert.equal(activeStatus.status, 200);
+      assert.deepEqual(await activeStatus.json(), { cryptographicState: 'RequestCreated', version: 'v1' });
+      assert.equal((await fetch(`${origin}/api/roundtrips/${randomUUID()}`, { headers: management })).status, 404);
+      const alternateVerifier = await application!.runtime.agent.openid4vc.verifier.createVerifier();
+      const alternateRequest = await application!.runtime.agent.openid4vc.verifier.createAuthorizationRequest({
+        verifierId: alternateVerifier.verifierId,
+        version: 'v1',
+        requestSigner: { method: 'did', didUrl: application!.runtime.identity.kid },
+        dcql: { query: DCQL },
+      });
+      assert.equal((await fetch(`${origin}/api/roundtrips/${alternateRequest.verificationSession.id}`, { headers: management })).status, 404);
+      assert.equal((await fetch(`${origin}/api/presentation-requests/${alternateRequest.verificationSession.id}/result`, { headers: management })).status, 404);
+    });
     await t.test('storage unavailable fails closed before verification', async () => {
       const context: AgentContext = application!.runtime.agent.context;
       await docker('stop', `${label}-pg`);
       assert.equal((await fetch(`${origin}/api/issuance-sessions/${issuedSessionForOutage}`, { headers: management })).status, 503);
       assert.equal((await fetch(`${origin}/api/presentation-requests/${presentationForOutage}/result`, { headers: management })).status, 503);
+      assert.equal((await fetch(`${origin}/api/roundtrips/${presentationForOutage}`, { headers: management })).status, 503);
       await assert.rejects(claimVerification(context, randomUUID(), randomUUID()), /Unable to reserve/);
       await application!.close(); application = undefined;
     });

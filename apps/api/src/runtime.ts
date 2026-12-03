@@ -177,6 +177,19 @@ export function installActiveIssuerGuard(
   }
 }
 
+/** Load a verification session only when it belongs to the persisted active verifier. */
+export async function getActiveVerificationSession<T extends { verifierId: string }>(
+  verifier: { getVerificationSessionById(id: string): Promise<T> },
+  verifierId: string,
+  id: string,
+): Promise<T> {
+  const session = await verifier.getVerificationSessionById(id);
+  if (!verifierId || session.verifierId !== verifierId) {
+    throw new RecordNotFoundError('Unknown presentation', { recordType: 'VerificationSession' });
+  }
+  return session;
+}
+
 export type Maintenance = { operation: 'provision' | 'retire' | 'rekey' | 'upgrade'; previousGeneration?: string; newStoreKey?: string; operationId?: string };
 export async function createRuntime(app: Express, config: Config, maintenance?: Maintenance) {
   if (maintenance) assertMaintenanceLock(config.controlDirectory, maintenance.operationId, maintenance.operation, config.hosted);
@@ -341,8 +354,7 @@ export async function createRuntime(app: Express, config: Config, maintenance?: 
     return { agent, fence, policy: verificationPolicy, createPresentation, async revoke(id: string) { fence.assert(); const result = await verificationPolicy.revoke(id); fence.assert(); return result; },
       async presentationResult(id: string) {
         fence.assert();
-        const session = await agent.openid4vc.verifier.getVerificationSessionById(id);
-        if (session.verifierId !== verifierId) throw new RecordNotFoundError('Unknown presentation', { recordType: 'VerificationSession' });
+        const session = await getActiveVerificationSession(agent.openid4vc.verifier, verifierId, id);
         if (session.state !== 'ResponseVerified') return { id, accepted: false, checkedAt: new Date().toISOString() };
         const result = await verificationPolicy.result(session, presentationToken(session.authorizationResponsePayload?.vp_token), session.requestPayload.client_id!, session.requestPayload.nonce);
         fence.assert(); return result;
@@ -358,7 +370,10 @@ export async function createRuntime(app: Express, config: Config, maintenance?: 
         const request = await agent.openid4vc.verifier.createAuthorizationRequest({ verifierId: verifier.verifierId, version: 'v1', requestSigner: { method: 'did', didUrl: issuerKid }, dcql: { query: DCQL } });
         return { offer: offer.offer, request: request.authorizationRequest, sessionId: request.verificationSession.id };
       },
-      async status(id: string) { const session = await agent.openid4vc.verifier.getVerificationSessionById(id); return { cryptographicState: session.state, version: session.openId4VpVersion }; },
+      async status(id: string) {
+        const session = await getActiveVerificationSession(agent.openid4vc.verifier, verifierId, id);
+        return { cryptographicState: session.state, version: session.openId4VpVersion };
+      },
       close: () => agent.shutdown(),
     };
   } catch (error) { await agent.shutdown().catch(() => {}); throw error; }
