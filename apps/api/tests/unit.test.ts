@@ -221,6 +221,7 @@ test('credential JSON parsing boundary enforces UTF-8 and rejects repeated membe
       ['application/json; charset=utf-8', Buffer.from(valid, 'utf8')],
       ['application/json; charset=UTF-8', Buffer.from(valid, 'utf8')],
       ['application/json; CHARSET="Utf-8"', Buffer.from(valid, 'utf8')],
+      ['application/json; extension="example; charset=utf-16"; charset=utf-8', Buffer.from(valid, 'utf8')],
       ['application/json', Buffer.from('\uFEFF' + valid, 'utf8')],
       ['application/json; charset=utf-8', Buffer.from('\uFEFF' + valid, 'utf8')],
     ] as const;
@@ -251,6 +252,18 @@ test('credential JSON parsing boundary enforces UTF-8 and rejects repeated membe
       const headers = { 'content-type': `application/json; charset=${charset}`, authorization: 'Bearer synthetic-token' };
       const rejected = await fetch(path, { method: 'POST', headers, body });
       assert.equal(rejected.status, 400, charset);
+      assert.deepEqual(await rejected.json(), { error: 'invalid_credential_request' });
+    }
+
+    for (const contentType of [
+      'application/json; charset=utf-8; charset=utf-16',
+      'application/json; charset=utf-16; charset=utf-8',
+      'application/json; charset=""',
+      'application/json; charset=utf-8; CHARSET="UTF-8"',
+    ]) {
+      const headers = { 'content-type': contentType, authorization: 'Bearer synthetic-token' };
+      const rejected = await fetch(path, { method: 'POST', headers, body: valid });
+      assert.equal(rejected.status, 400, contentType);
       assert.deepEqual(await rejected.json(), { error: 'invalid_credential_request' });
     }
 

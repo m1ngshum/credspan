@@ -115,14 +115,28 @@ async function bounded<T>(work: Promise<T>, milliseconds: number): Promise<T> {
 
 const CREDENTIAL_ENDPOINT_PATH = /^\/issuer\/[^/]+\/credential\/?$/i;
 
+function hasValidCredentialCharset(contentType: string) {
+  let seenCharset = false;
+  // Read whole parameters so a semicolon inside a quoted value cannot count as a separator.
+  for (const [, name, quoted, unquoted] of contentType.matchAll(/;[ \t]*([^;= \t]+)[ \t]*=[ \t]*(?:"((?:\\.|[^"\\])*)"|([^;]*))/g)) {
+    if (name.toLowerCase() !== 'charset') continue;
+    const value = quoted === undefined ? unquoted.trim() : quoted.replace(/\\(.)/g, '$1');
+    if (seenCharset || value.toLowerCase() !== 'utf-8') return false;
+    seenCharset = true;
+  }
+  return true;
+}
+
 /** Install the bounded JSON and URL-encoded body parsers and error mapper. */
 export function installBodyParsers(server: express.Express) {
   server.post(CREDENTIAL_ENDPOINT_PATH, express.text({
     type: 'application/json',
     limit: '32kb',
-    verify(_request, _response, body, encoding) {
-      // OpenID4VCI 1.0 and RFC 8259 require UTF-8 JSON; reject conflicting charsets and invalid bytes before decoding.
-      if (encoding !== 'utf-8' || !isUtf8(body)) throw new Error('Invalid UTF-8 JSON');
+    verify(request, _response, body, encoding) {
+      // Express resolves one encoding, so inspect the original header for empty or repeated charsets.
+      if (encoding !== 'utf-8' || !hasValidCredentialCharset(request.headers['content-type'] ?? '') || !isUtf8(body)) {
+        throw new Error('Invalid UTF-8 JSON');
+      }
     },
   }), (request, response, next) => {
     const text = request.body;
