@@ -495,6 +495,10 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
         assert.equal(response.status, 503);
         assertPrivateHeaders(response);
         assert.deepEqual(await response.json(), { error: 'deployment_fenced' });
+        const fencedStatus = await fetch(origin + new URL(application!.runtime.policy.uri).pathname);
+        assert.equal(fencedStatus.status, 503);
+        assert.equal(fencedStatus.headers.get('cache-control'), 'no-store');
+        assert.deepEqual(await fencedStatus.json(), { error: 'deployment_fenced' });
       } finally { await setFence('active'); }
     });
     await t.test('malformed boundaries create no arbitrary claims; encrypted PEX cannot reach sentinel', async () => {
@@ -949,7 +953,20 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
       const fresh = await original();
       const decoded = decodeJwt(fresh); assert.equal(decoded.sub, policy.uri); assert.equal(decoded.ttl, 30);
       const publicResponse = await fetch(origin + new URL(policy.uri).pathname);
-      assert.equal(publicResponse.status, 200); assert.equal(publicResponse.headers.get('content-type')?.split(';')[0], 'application/statuslist+jwt');
+      assert.equal(publicResponse.status, 200);
+      assert.equal(publicResponse.headers.get('content-type')?.split(';')[0], 'application/statuslist+jwt');
+      assert.equal(publicResponse.headers.get('cache-control'), 'no-store');
+      const unknownCohort = await fetch(`${origin}/status-lists/${randomUUID()}`);
+      assert.equal(unknownCohort.status, 404);
+      assert.equal(unknownCohort.headers.get('cache-control'), 'no-store');
+      assert.deepEqual(await unknownCohort.json(), { error: 'unknown_cohort' });
+      policy.statusToken = async () => { throw Error('Synthetic status unavailable'); };
+      try {
+        const unavailableStatus = await fetch(origin + new URL(policy.uri).pathname);
+        assert.equal(unavailableStatus.status, 503);
+        assert.equal(unavailableStatus.headers.get('cache-control'), 'no-store');
+        assert.deepEqual(await unavailableStatus.json(), { error: 'status_unavailable' });
+      } finally { policy.statusToken = original; }
       const foreign = await application!.runtime.agent.kms.createKey({ type: { kty: 'OKP', crv: 'Ed25519' } });
       const foreignDid = await application!.runtime.agent.dids.create({ method: 'key', options: { keyId: foreign.keyId } });
       if (foreignDid.didState.state !== 'finished') throw Error('Foreign signer creation failed');

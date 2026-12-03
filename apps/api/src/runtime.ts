@@ -138,6 +138,21 @@ export const validateCredentialRequest: RequestHandler = (request, response, nex
   next();
 };
 
+export function installStatusListRoute(
+  app: Express,
+  resolve: () => { activeCohort: string; policy?: Pick<VerificationPolicy, 'statusToken'> },
+) {
+  app.get('/status-lists/:cohort', async (request, response, next) => {
+    if (request.params.cohort !== resolve().activeCohort) { response.status(404).json({ error: 'unknown_cohort' }); return; }
+    next();
+  });
+  app.get('/status-lists/:cohort', async (_request, response) => {
+    const { policy } = resolve();
+    try { if (!policy) throw Error('Not ready'); response.type('application/statuslist+jwt').send(await localStatusToken(policy)); }
+    catch { response.status(503).json({ error: 'status_unavailable' }); }
+  });
+}
+
 export type Maintenance = { operation: 'provision' | 'retire' | 'rekey' | 'upgrade'; previousGeneration?: string; newStoreKey?: string; operationId?: string };
 export async function createRuntime(app: Express, config: Config, maintenance?: Maintenance) {
   if (maintenance) assertMaintenanceLock(config.controlDirectory, maintenance.operationId, maintenance.operation, config.hosted);
@@ -145,11 +160,7 @@ export async function createRuntime(app: Express, config: Config, maintenance?: 
   let issuerKid = '';
   let policy: VerificationPolicy | undefined;
   let activeCohort = '';
-  app.get('/status-lists/:cohort', async (request, response, next) => { if (request.params.cohort !== activeCohort) { response.status(404).json({ error: 'unknown_cohort' }); return; } next(); });
-  app.get('/status-lists/:cohort', async (_request, response) => {
-    try { if (!policy) throw Error('Not ready'); response.setHeader('Cache-Control', 'no-store'); response.type('application/statuslist+jwt').send(await localStatusToken(policy)); }
-    catch { response.status(503).json({ error: 'status_unavailable' }); }
-  });
+  installStatusListRoute(app, () => ({ activeCohort, policy }));
   let activeIssuerId = '';
   let activeVerifierId = '';
   app.use('/verifier/:verifierId', (request, response, next) => { if (request.params.verifierId !== activeVerifierId) { response.status(404).json({ error: 'unknown_verifier' }); return; } next(); });
@@ -340,7 +351,7 @@ function presentationToken(value: unknown): string {
   return presentations[0];
 }
 
-async function localStatusToken(policy: VerificationPolicy) {
+async function localStatusToken(policy: Pick<VerificationPolicy, 'statusToken'>) {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try { return await Promise.race([policy.statusToken(), new Promise<never>((_resolve, reject) => { timer = setTimeout(() => reject(Error('Status generation timed out')), 2000); })]); }
   finally { clearTimeout(timer); }
