@@ -14,3 +14,12 @@ await writeFile(transport, source.replace(
   requestSecurity,
   '    if (opts.redirect === undefined) {\n      opts.redirect = _config.redirect;\n    }\n\n' + requestSecurity,
 ));
+
+const utils = new URL('./src/generated/client/utils.gen.ts', import.meta.url);
+const utilsSource = await readFile(utils, 'utf8');
+const configMerge = '  const config = { ...a, ...b };';
+if (utilsSource.split(configMerge).length !== 2) throw new Error('Expected one generated config merge');
+await writeFile(utils, utilsSource.replace(
+  configMerge,
+  configMerge + '\n  if (config.redirect === undefined) {\n    config.redirect = a.redirect;\n  }',
+));

@@ -12,7 +12,7 @@
   },
   "scripts": {
     "generate": "node generate.mjs",
-    "check": "pnpm build && node --test parser-compatibility.test.mjs",
+    "check": "pnpm build && node --test parser-compatibility.test.mjs redirect.test.mjs",
     "build": "tsc -p tsconfig.json"
   },
   "devDependencies": {
