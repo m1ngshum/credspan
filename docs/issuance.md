@@ -25,7 +25,7 @@ Omitting `proofs` from an otherwise valid membership request returns `invalid_pr
 Send token requests as `application/x-www-form-urlencoded`. The token endpoint reports malformed input as `invalid_request`, other grant types as `unsupported_grant_type` and an invalid preauthorized grant as `invalid_grant`. The deployment recovery test uses this encoding both when redeeming a grant and when checking that the retired issuer rejects it. [Deployment recovery test](../ops/deployment.test.mjs)
 
 
-The protocol accepts only final preauthorized issuance for `membership`, with one JWT proof. Authorization-code/refresh grants, PIN, client assertions/attestations, DPoP, batching, deferred response options and profile changes are unsupported. The guards use the same Express matchers as Credo, so case and trailing-slash aliases cannot bypass validation. Existing-but-inactive issuer records cannot redeem the active issuer's grant.
+The protocol accepts only final preauthorized issuance for `membership`, with one JWT proof. Authorization-code/refresh grants, PIN, client assertions/attestations, DPoP, batching, deferred response options and profile changes are unsupported. The guards use the same Express matchers as Credo, so case and trailing-slash aliases cannot bypass validation. Both the canonical root discovery routes (`/.well-known/openid-credential-issuer/issuer/{issuerId}` and `/.well-known/oauth-authorization-server/issuer/{issuerId}`) and the `/issuer/{issuerId}/.well-known/*` aliases are restricted to the configured active issuer; inactive and unknown issuer IDs return `404` (`unknown_issuer`). Existing-but-inactive issuer records cannot redeem the active issuer's grant.
 
 Two independent immutable native Askar inserts protect redemption:
 

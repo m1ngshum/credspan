@@ -483,3 +483,79 @@ test('status-list request boundary sets Cache-Control: no-store across 200, 404,
     } finally { fenced = false; }
   } finally { await listener.close(); }
 });
+
+test('active issuer guard restricts canonical discovery routes and issuer aliases to the active issuer', async () => {
+  const express = (await import('express')).default;
+  const { installRequestBoundaries } = await import('../src/app.js');
+  const { installActiveIssuerGuard } = await import('../src/runtime.js');
+  const server = express();
+  server.disable('x-powered-by');
+  let activeIssuerId = '';
+
+  const listener = await new Promise<import('node:net').AddressInfo & { close: () => Promise<void> }>(resolve => {
+    const httpServer = server.listen(0, '127.0.0.1', () => {
+      const address = httpServer.address() as import('node:net').AddressInfo;
+      installRequestBoundaries(server, {
+        publicUrl: `http://127.0.0.1:${address.port}`,
+        hosted: false,
+        port: address.port,
+        apiKey: 'm'.repeat(32),
+      });
+      installActiveIssuerGuard(server, () => activeIssuerId);
+      for (const path of [
+        '/.well-known/openid-credential-issuer/issuer/:issuerId',
+        '/.well-known/oauth-authorization-server/issuer/:issuerId',
+        '/issuer/:issuerId/.well-known/openid-credential-issuer',
+        '/issuer/:issuerId/.well-known/oauth-authorization-server',
+      ]) {
+        server.get(path, (request, response) => response.status(200).json({ issuerId: request.params.issuerId }));
+      }
+      resolve({ ...address, close: () => new Promise(done => httpServer.close(() => done())) });
+    });
+  });
+
+  try {
+    const origin = `http://127.0.0.1:${listener.port}`;
+    // Fails closed before the active issuer identity is loaded.
+    for (const path of [
+      '/.well-known/openid-credential-issuer/issuer/active-issuer',
+      '/.well-known/oauth-authorization-server/issuer/active-issuer',
+      '/issuer/active-issuer/.well-known/openid-credential-issuer',
+    ]) {
+      const preInit = await fetch(`${origin}${path}`);
+      assert.equal(preInit.status, 404, path);
+      assert.deepEqual(await preInit.json(), { error: 'unknown_issuer' });
+    }
+
+    activeIssuerId = 'active-issuer';
+    for (const candidateIssuerId of ['inactive-issuer', 'unknown-issuer']) {
+      for (const path of [
+        `/.well-known/openid-credential-issuer/issuer/${candidateIssuerId}`,
+        `/.WELL-KNOWN/openid-credential-issuer/ISSUER/${candidateIssuerId}/`,
+        `/.well-known/oauth-authorization-server/issuer/${candidateIssuerId}`,
+        `/.WELL-KNOWN/oauth-authorization-server/ISSUER/${candidateIssuerId}/`,
+        `/issuer/${candidateIssuerId}/.well-known/openid-credential-issuer`,
+        `/issuer/${candidateIssuerId}/.well-known/oauth-authorization-server`,
+      ]) {
+        const rejected = await fetch(`${origin}${path}`);
+        assert.equal(rejected.status, 404, path);
+        assert.deepEqual(await rejected.json(), { error: 'unknown_issuer' });
+      }
+    }
+
+    for (const path of [
+      `/.well-known/openid-credential-issuer/issuer/${activeIssuerId}`,
+      `/.WELL-KNOWN/openid-credential-issuer/ISSUER/${activeIssuerId}/`,
+      `/.well-known/oauth-authorization-server/issuer/${activeIssuerId}`,
+      `/.WELL-KNOWN/oauth-authorization-server/ISSUER/${activeIssuerId}/`,
+      `/issuer/${activeIssuerId}/.well-known/openid-credential-issuer`,
+      `/issuer/${activeIssuerId}/.WELL-KNOWN/openid-credential-issuer/`,
+      `/issuer/${activeIssuerId}/.well-known/oauth-authorization-server`,
+      `/issuer/${activeIssuerId}/.WELL-KNOWN/oauth-authorization-server/`,
+    ]) {
+      const ok = await fetch(`${origin}${path}`);
+      assert.equal(ok.status, 200, path);
+      assert.deepEqual(await ok.json(), { issuerId: activeIssuerId });
+    }
+  } finally { await listener.close(); }
+});

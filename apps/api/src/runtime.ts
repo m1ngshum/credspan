@@ -153,6 +153,30 @@ export function installStatusListRoute(
   });
 }
 
+/** Restrict issuer operational and discovery routes to the configured active issuer. */
+export function installActiveIssuerGuard(
+  app: Express,
+  resolveActiveIssuerId: () => string,
+  basePath = '/issuer',
+) {
+  const issuerPath = `${basePath.replace(/\/+$/, '')}/:issuerId`;
+  const guard: RequestHandler = (request, response, next) => {
+    if (request.params.issuerId !== resolveActiveIssuerId()) {
+      response.status(404).json({ error: 'unknown_issuer' });
+      return;
+    }
+    next();
+  };
+  // Credo 0.7.5 mounts canonical issuer and OAuth authorization server metadata at root /.well-known routes.
+  for (const path of [
+    issuerPath,
+    `/.well-known/openid-credential-issuer${issuerPath}`,
+    `/.well-known/oauth-authorization-server${issuerPath}`,
+  ]) {
+    app.use(path, guard);
+  }
+}
+
 export type Maintenance = { operation: 'provision' | 'retire' | 'rekey' | 'upgrade'; previousGeneration?: string; newStoreKey?: string; operationId?: string };
 export async function createRuntime(app: Express, config: Config, maintenance?: Maintenance) {
   if (maintenance) assertMaintenanceLock(config.controlDirectory, maintenance.operationId, maintenance.operation, config.hosted);
@@ -164,10 +188,7 @@ export async function createRuntime(app: Express, config: Config, maintenance?: 
   let activeIssuerId = '';
   let activeVerifierId = '';
   app.use('/verifier/:verifierId', (request, response, next) => { if (request.params.verifierId !== activeVerifierId) { response.status(404).json({ error: 'unknown_verifier' }); return; } next(); });
-  app.use('/issuer/:issuerId', (request, response, next) => {
-    if (request.params.issuerId !== activeIssuerId) { response.status(404).json({ error: 'unknown_issuer' }); return; }
-    next();
-  });
+  installActiveIssuerGuard(app, () => activeIssuerId);
   const agent = new Agent({ config: { allowInsecureHttpUrls: new URL(config.publicUrl).protocol === 'http:', autoUpdateStorageOnStartup: false, logger: new ConsoleLogger(LogLevel.Off) }, dependencies: { ...agentDependencies, fetch: async (input, _init) => {
       if (!policy || String(input) !== policy.uri) throw Error('Only the configured local status URI is permitted');
       const token = await localStatusToken(policy);

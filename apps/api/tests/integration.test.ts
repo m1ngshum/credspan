@@ -636,6 +636,34 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
       const alternateOffer = await application!.runtime.agent.openid4vc.issuer.createCredentialOffer({ issuerId: alternate.issuerId, credentialConfigurationIds: ['membership'], version: 'v1', preAuthorizedCodeFlowConfig: {} });
       assert.equal((await fetch(`${origin}/api/issuance-sessions/${alternateOffer.issuanceSession.id}`, { headers: management })).status, 404);
       assert.equal((await token(`${configEnv.PUBLIC_URL}/issuer/${alternate.issuerId}`, code)).status, 404, 'An existing but inactive issuer cannot redeem the active issuer grant');
+      for (const candidateIssuerId of [alternate.issuerId, randomUUID()]) {
+        for (const discoveryPath of [
+          `/.well-known/openid-credential-issuer/issuer/${candidateIssuerId}`,
+          `/.WELL-KNOWN/openid-credential-issuer/ISSUER/${candidateIssuerId}/`,
+          `/.well-known/oauth-authorization-server/issuer/${candidateIssuerId}`,
+          `/.WELL-KNOWN/oauth-authorization-server/ISSUER/${candidateIssuerId}/`,
+          `/issuer/${candidateIssuerId}/.well-known/openid-credential-issuer`,
+          `/issuer/${candidateIssuerId}/.well-known/oauth-authorization-server`,
+        ]) {
+          const response = await fetch(`${origin}${discoveryPath}`);
+          assert.equal(response.status, 404, discoveryPath);
+          assert.deepEqual(await response.json(), { error: 'unknown_issuer' }, discoveryPath);
+        }
+      }
+      for (const activeDiscoveryPath of [
+        `/.well-known/openid-credential-issuer${issuerPath}`,
+        `/.WELL-KNOWN/openid-credential-issuer${issuerPath}/`,
+        `/.well-known/oauth-authorization-server${issuerPath}`,
+        `/.WELL-KNOWN/oauth-authorization-server${issuerPath}/`,
+        `${issuerPath}/.well-known/openid-credential-issuer`,
+        `${issuerPath}/.WELL-KNOWN/openid-credential-issuer/`,
+        `${issuerPath}/.well-known/oauth-authorization-server`,
+        `${issuerPath}/.WELL-KNOWN/oauth-authorization-server/`,
+      ]) {
+        const response = await fetch(`${origin}${activeDiscoveryPath}`);
+        assert.equal(response.status, 200, activeDiscoveryPath);
+        await response.json();
+      }
       const foreignGrant = alternateOffer.issuanceSession.credentialOfferPayload.grants?.['urn:ietf:params:oauth:grant-type:pre-authorized_code']; assert.ok(foreignGrant);
       const foreignResponse = await token(issuer, foreignGrant['pre-authorized_code']);
       assert.equal(foreignResponse.status, 400, 'A foreign issuer grant at the active endpoint is a protocol rejection');
