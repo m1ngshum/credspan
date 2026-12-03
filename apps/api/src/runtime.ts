@@ -108,6 +108,64 @@ export function installPreauthorizedMetadata(service: OpenId4VcIssuerService) {
   };
 }
 
+/** Validate the OpenID4VCI token request Content-Type, UTF-8 form body, and pre-authorized parameters before grant lookup. */
+export const validateTokenRequest: RequestHandler = (request, response, next) => {
+  response.setHeader('Cache-Control', 'no-store');
+  response.setHeader('Referrer-Policy', 'no-referrer');
+  const reject = (error: 'invalid_request' | 'unsupported_grant_type' = 'invalid_request') => {
+    response.status(400).json({ error });
+  };
+  const contentTypes = request.headersDistinct['content-type'];
+  if (!contentTypes || contentTypes.length !== 1) {
+    reject();
+    return;
+  }
+  if (!request.is('application/x-www-form-urlencoded') || !hasValidUtf8Charset(request.headers['content-type'] ?? '')) {
+    reject();
+    return;
+  }
+  if (!Buffer.isBuffer(request.body)) {
+    reject();
+    return;
+  }
+  const form = parseStrictUrlencodedForm(request.body);
+  if (!form) {
+    reject();
+    return;
+  }
+  const grantType = form.get('grant_type');
+  const clientId = form.get('client_id');
+  if (
+    grantType === undefined ||
+    !validGrantType(grantType) ||
+    (clientId !== undefined && clientId.length > 2048) ||
+    ['authorization', 'dpop', 'oauth-client-attestation', 'oauth-client-attestation-pop'].some(
+      header => request.headers[header] !== undefined,
+    )
+  ) {
+    reject();
+    return;
+  }
+  // Classify unsupported grants before applying the pre-authorized parameter rules (RFC 6749 §5.2).
+  if (grantType !== PREAUTHORIZED) {
+    reject('unsupported_grant_type');
+    return;
+  }
+  const code = form.get('pre-authorized_code');
+  // RFC 6749 §3.2 treats valueless parameters as omitted after duplicate detection.
+  if (
+    unsupportedPreauthorizedParameters.some(key => (form.get(key) ?? '') !== '') ||
+    !code ||
+    code.length > 256
+  ) {
+    reject();
+    return;
+  }
+  // Ignore unrecognized parameters (OpenID4VCI §6.1) and omit empty client_id (RFC 6749 §3.2).
+  request.body = { grant_type: PREAUTHORIZED, 'pre-authorized_code': code, ...(clientId && { client_id: clientId }) };
+  next();
+};
+
 /** Validate the OpenID4VCI credential request boundary before auth or issuance state changes. */
 export const validateCredentialRequest: RequestHandler = (request, response, next) => {
   // OpenID4VCI 1.0 §8.2 requires JSON for unencrypted credential requests.
@@ -297,26 +355,7 @@ export async function createRuntime(app: Express, config: Config, maintenance?: 
   ].map(issuerRoute), (_request, response) => {
     response.status(404).json({ error: 'unsupported_issuer_endpoint' });
   });
-  app.post(issuerRoute(issuerConfig.accessTokenEndpointPath), (request, response, next) => {
-    response.setHeader('Cache-Control', 'no-store');
-    const form: ReadonlyMap<string, string> | undefined = response.locals.tokenForm;
-    const grantType = form?.get('grant_type');
-    const clientId = form?.get('client_id');
-    if (!request.is('application/x-www-form-urlencoded') || !form || grantType === undefined || !validGrantType(grantType) ||
-        (clientId !== undefined && clientId.length > 2048) ||
-        ['authorization', 'dpop', 'oauth-client-attestation', 'oauth-client-attestation-pop'].some(header => request.headers[header] !== undefined)) {
-      response.status(400).json({ error: 'invalid_request' }); return;
-    }
-    // Classify unsupported grants before applying the pre-authorized parameter rules (RFC 6749 §5.2).
-    if (grantType !== PREAUTHORIZED) { response.status(400).json({ error: 'unsupported_grant_type' }); return; }
-    const code = form.get('pre-authorized_code');
-    // RFC 6749 §3.2 treats valueless parameters as omitted after duplicate detection.
-    if (unsupportedPreauthorizedParameters.some(key => (form.get(key) ?? '') !== '') ||
-        !code || code.length > 256) { response.status(400).json({ error: 'invalid_request' }); return; }
-    // Ignore unrecognized parameters (OpenID4VCI §6.1) and omit empty client_id (RFC 6749 §3.2).
-    request.body = { grant_type: PREAUTHORIZED, 'pre-authorized_code': code, ...(clientId && { client_id: clientId }) };
-    next();
-  });
+  app.post(issuerRoute(issuerConfig.accessTokenEndpointPath), validateTokenRequest);
   app.post(issuerRoute(issuerConfig.credentialEndpointPath), validateCredentialRequest);
   app.post(verifierRoute(verifierConfig.authorizationEndpoint), validateAuthorizationRequest);
   try {
