@@ -260,3 +260,168 @@ test('credential JSON parsing boundary rejects repeated members while preserving
     assert.deepEqual(await unrelated.json(), { body: { a: 2 } });
   } finally { await listener.close(); }
 });
+
+test('management Bearer guard runs after host, origin, and maintenance checks and before body parsing', async () => {
+  const express = (await import('express')).default;
+  const { request: httpRequest } = await import('node:http');
+  const { installRequestBoundaries } = await import('../src/app.js');
+  const apiKey = 'm'.repeat(32);
+  const server = express();
+  server.disable('x-powered-by');
+  let fenced = false;
+  let apiCalls = 0;
+
+  const listener = await new Promise<import('node:net').AddressInfo & { close: () => Promise<void> }>(resolve => {
+    const httpServer = server.listen(0, '127.0.0.1', () => {
+      const address = httpServer.address() as import('node:net').AddressInfo;
+      installRequestBoundaries(server, {
+        publicUrl: `http://127.0.0.1:${address.port}`,
+        hosted: false,
+        port: address.port,
+        apiKey,
+      }, () => { if (fenced) throw Error('fenced'); });
+      server.post('/api/presentation-requests', (request, response) => {
+        apiCalls++;
+        response.status(200).json({ ok: true, body: request.body });
+      });
+      server.post('/issuer/active/credential', (_request, response) => response.status(200).json({ ok: true }));
+      server.post('/issuer/active/token', (_request, response) => response.status(200).json({ ok: true }));
+      resolve({ ...address, close: () => new Promise(done => httpServer.close(() => done())) });
+    });
+  });
+
+  try {
+    const origin = `http://127.0.0.1:${listener.port}`;
+    const oversized = JSON.stringify({ padding: 'x'.repeat(33 * 1024) });
+
+    // Host check precedes /api authentication.
+    const badHost = await new Promise<{ status: number; headers: Record<string, string | string[] | undefined>; body: unknown }>((resolve, reject) => {
+      const req = httpRequest(`${origin}/api/presentation-requests`, {
+        method: 'POST',
+        headers: { host: 'invalid.example', 'content-type': 'application/json' },
+      }, async res => {
+        const chunks: Buffer[] = [];
+        for await (const chunk of res) chunks.push(chunk);
+        resolve({ status: res.statusCode!, headers: res.headers, body: JSON.parse(Buffer.concat(chunks).toString()) });
+      });
+      req.on('error', reject);
+      req.end('{');
+    });
+    assert.equal(badHost.status, 421);
+    assert.equal(badHost.headers['www-authenticate'], undefined);
+    assert.equal(badHost.headers['cache-control'], 'no-store');
+    assert.equal(badHost.headers['referrer-policy'], 'no-referrer');
+    assert.deepEqual(badHost.body, { error: 'invalid_host' });
+
+    // Origin check precedes /api authentication.
+    const badOrigin = await fetch(`${origin}/api/presentation-requests`, {
+      method: 'POST',
+      headers: { origin: 'https://invalid.example', 'content-type': 'application/json' },
+      body: '{',
+    });
+    assert.equal(badOrigin.status, 403);
+    assert.equal(badOrigin.headers.get('www-authenticate'), null);
+    assert.equal(badOrigin.headers.get('cache-control'), 'no-store');
+    assert.equal(badOrigin.headers.get('referrer-policy'), 'no-referrer');
+    assert.deepEqual(await badOrigin.json(), { error: 'invalid_origin' });
+
+    // Maintenance fence check precedes /api authentication.
+    fenced = true;
+    try {
+      const fencedResponse = await fetch(`${origin}/api/presentation-requests`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: '{',
+      });
+      assert.equal(fencedResponse.status, 503);
+      assert.equal(fencedResponse.headers.get('www-authenticate'), null);
+      assert.equal(fencedResponse.headers.get('cache-control'), 'no-store');
+      assert.equal(fencedResponse.headers.get('referrer-policy'), 'no-referrer');
+      assert.deepEqual(await fencedResponse.json(), { error: 'deployment_fenced' });
+    } finally { fenced = false; }
+
+    // Unauthenticated management requests receive 401 before body parsing regardless of body validity.
+    for (const [path, headers, body] of [
+      ['/api/presentation-requests', { 'content-type': 'application/json' }, '{'],
+      ['/API/presentation-requests', { 'content-type': 'application/json; charset=iso-8859-1' }, '{}'],
+      ['/api/presentation-requests', { 'content-type': 'application/json' }, oversized],
+      ['/api/presentation-requests', { 'content-type': 'application/x-www-form-urlencoded; charset=utf-16' }, 'a=b'],
+      ['/api/presentation-requests', { 'content-type': 'application/json', authorization: 'Bearer wrong-key' }, '{'],
+    ] as const) {
+      const response = await fetch(`${origin}${path}`, { method: 'POST', headers, body });
+      assert.equal(response.status, 401, path);
+      assert.equal(response.headers.get('www-authenticate'), 'Bearer realm="credspan-management"');
+      assert.equal(response.headers.get('cache-control'), 'no-store');
+      assert.equal(response.headers.get('referrer-policy'), 'no-referrer');
+      assert.deepEqual(await response.json(), { error: 'unauthorized' });
+    }
+
+    // Duplicate Authorization headers must also receive 401 before body parsing.
+    const duplicateAuth = await new Promise<{ status: number; wwwAuthenticate: string | string[] | undefined; body: unknown }>((resolve, reject) => {
+      const req = httpRequest(`${origin}/api/presentation-requests`, {
+        method: 'POST',
+        headers: ['Host', `127.0.0.1:${listener.port}`, 'Authorization', `Bearer ${apiKey}`, 'Authorization', `Bearer ${apiKey}`, 'Content-Type', 'application/json', 'Content-Length', '1'],
+      }, async res => {
+        const chunks: Buffer[] = [];
+        for await (const chunk of res) chunks.push(chunk);
+        resolve({ status: res.statusCode!, wwwAuthenticate: res.headers['www-authenticate'], body: JSON.parse(Buffer.concat(chunks).toString()) });
+      });
+      req.on('error', reject);
+      req.end('{');
+    });
+    assert.equal(duplicateAuth.status, 401);
+    assert.equal(duplicateAuth.wwwAuthenticate, 'Bearer realm="credspan-management"');
+    assert.deepEqual(duplicateAuth.body, { error: 'unauthorized' });
+    assert.equal(apiCalls, 0);
+
+    // Authenticated management requests still receive parser 400 and 413 responses.
+    const authHeaders = { authorization: `Bearer ${apiKey}` };
+    for (const [contentType, body] of [
+      ['application/json', '{'],
+      ['application/json; charset=iso-8859-1', '{}'],
+    ] as const) {
+      const badBody = await fetch(`${origin}/api/presentation-requests`, {
+        method: 'POST',
+        headers: { ...authHeaders, 'content-type': contentType },
+        body,
+      });
+      assert.equal(badBody.status, 400, contentType);
+      assert.deepEqual(await badBody.json(), { error: 'invalid_body' });
+    }
+
+    const tooLarge = await fetch(`${origin}/api/presentation-requests`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'content-type': 'application/json' },
+      body: oversized,
+    });
+    assert.equal(tooLarge.status, 413);
+    assert.deepEqual(await tooLarge.json(), { error: 'invalid_body' });
+    assert.equal(apiCalls, 0);
+
+    const validRequest = await fetch(`${origin}/api/presentation-requests`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'content-type': 'application/json' },
+      body: '{}',
+    });
+    assert.equal(validRequest.status, 200);
+    assert.deepEqual(await validRequest.json(), { ok: true, body: {} });
+    assert.equal(apiCalls, 1);
+
+    // Issuance credential and token endpoints still parse bodies without management auth.
+    const badCredential = await fetch(`${origin}/issuer/active/credential`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{',
+    });
+    assert.equal(badCredential.status, 400);
+    assert.deepEqual(await badCredential.json(), { error: 'invalid_credential_request' });
+
+    const badToken = await fetch(`${origin}/issuer/active/token`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{',
+    });
+    assert.equal(badToken.status, 400);
+    assert.deepEqual(await badToken.json(), { error: 'invalid_request' });
+  } finally { await listener.close(); }
+});
