@@ -12,6 +12,7 @@ import { createVerificationPolicy, credentialRecordId, MEMBERSHIP_HOLDER_ALGORIT
 import { createFence, assertMaintenanceLock } from './control.js';
 import type { Config } from './config.js';
 import { CREDENTIAL_LIFETIME_SECONDS, validateMembership, membershipMetadata, installIssuanceBoundaries, issuanceClaimId } from './issuance.js';
+import { hasValidUtf8Charset, parseStrictUrlencodedForm } from './http.js';
 
 export const VCT = 'urn:credspan:sandbox-membership';
 export const IDENTITY_RECORD = 'credspan:identity:v1';
@@ -153,6 +154,67 @@ export function installStatusListRoute(
   });
 }
 
+const AUTHORIZE_UUID_REGEXP = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const COMPACT_JWE_REGEXP = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
+
+/** Restrict verifier routes to the configured active verifier. */
+export function installActiveVerifierGuard(
+  app: Express,
+  resolveActiveVerifierId: () => string,
+  basePath = '/verifier',
+) {
+  const verifierPath = `${basePath.replace(/\/+$/, '')}/:verifierId`;
+  app.use(verifierPath, (request, response, next) => {
+    if (request.params.verifierId !== resolveActiveVerifierId()) {
+      response.status(404).json({ error: 'unknown_verifier' });
+      return;
+    }
+    next();
+  });
+}
+
+/** Validate the OpenID4VP direct_post.jwt HTTP envelope and compact JWE syntax before session claim/decryption. */
+export const validateAuthorizationRequest: RequestHandler = (request, response, next) => {
+  response.setHeader('Cache-Control', 'no-store');
+  response.setHeader('Referrer-Policy', 'no-referrer');
+  const reject = () => {
+    response.status(400).json({ error: 'invalid_request' });
+  };
+  const contentTypes = request.headersDistinct['content-type'];
+  if (!contentTypes || contentTypes.length !== 1) {
+    reject();
+    return;
+  }
+  if (!request.is('application/x-www-form-urlencoded') || !hasValidUtf8Charset(request.headers['content-type'] ?? '')) {
+    reject();
+    return;
+  }
+  const queryStart = request.url.indexOf('?');
+  const rawQuery = queryStart === -1 ? '' : request.url.slice(queryStart + 1);
+  if (
+    !rawQuery ||
+    rawQuery.includes('&') ||
+    Object.keys(request.query).length !== 1 ||
+    typeof request.query.session !== 'string' ||
+    !AUTHORIZE_UUID_REGEXP.test(request.query.session)
+  ) {
+    reject();
+    return;
+  }
+  if (!Buffer.isBuffer(request.body)) {
+    reject();
+    return;
+  }
+  const form = parseStrictUrlencodedForm(request.body);
+  const compactResponse = form?.size === 1 ? form.get('response') : undefined;
+  if (compactResponse === undefined || !COMPACT_JWE_REGEXP.test(compactResponse)) {
+    reject();
+    return;
+  }
+  request.body = { response: compactResponse };
+  next();
+};
+
 /** Restrict issuer operational and discovery routes to the configured active issuer. */
 export function installActiveIssuerGuard(
   app: Express,
@@ -200,7 +262,7 @@ export async function createRuntime(app: Express, config: Config, maintenance?: 
   installStatusListRoute(app, () => ({ activeCohort, policy }));
   let activeIssuerId = '';
   let activeVerifierId = '';
-  app.use('/verifier/:verifierId', (request, response, next) => { if (request.params.verifierId !== activeVerifierId) { response.status(404).json({ error: 'unknown_verifier' }); return; } next(); });
+  installActiveVerifierGuard(app, () => activeVerifierId);
   installActiveIssuerGuard(app, () => activeIssuerId);
   const agent = new Agent({ config: { allowInsecureHttpUrls: new URL(config.publicUrl).protocol === 'http:', autoUpdateStorageOnStartup: false, logger: new ConsoleLogger(LogLevel.Off) }, dependencies: { ...agentDependencies, fetch: async (input, _init) => {
       if (!policy || String(input) !== policy.uri) throw Error('Only the configured local status URI is permitted');
@@ -224,7 +286,9 @@ export async function createRuntime(app: Express, config: Config, maintenance?: 
       } }, verifier: { baseUrl: `${config.publicUrl}/verifier` } }),
     } });
   const issuerConfig = agent.modules.openid4vc.config.issuer!;
+  const verifierConfig = agent.modules.openid4vc.config.verifier!;
   const issuerRoute = (path: string) => `${new URL(issuerConfig.baseUrl).pathname}/:issuerId${path}`;
+  const verifierRoute = (path: string) => `${new URL(verifierConfig.baseUrl).pathname}/:verifierId${path}`;
   // Match Credo's configured paths with the same Express case and trailing-slash rules.
   app.all([
     issuerConfig.authorizationEndpoint, issuerConfig.pushedAuthorizationRequestEndpoint,
@@ -254,6 +318,7 @@ export async function createRuntime(app: Express, config: Config, maintenance?: 
     next();
   });
   app.post(issuerRoute(issuerConfig.credentialEndpointPath), validateCredentialRequest);
+  app.post(verifierRoute(verifierConfig.authorizationEndpoint), validateAuthorizationRequest);
   try {
   if (maintenance?.operation === 'provision') await agent.modules.askar.provisionStore();
   else await agent.modules.askar.openStore();

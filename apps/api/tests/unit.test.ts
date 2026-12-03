@@ -741,3 +741,267 @@ test('roundtrip status reads return 200 for active-verifier sessions and 404 for
     if (httpServer.listening) await new Promise<void>(done => httpServer.close(() => done()));
   }
 });
+
+test('verifier direct_post.jwt boundary enforces active verifier, UTF-8 form envelope, single parameters, and compact JWE syntax before claimVerification', async () => {
+  const { randomUUID } = await import('node:crypto');
+  const { request: httpRequest } = await import('node:http');
+  const express = (await import('express')).default;
+  const { installRequestBoundaries } = await import('../src/app.js');
+  const { installActiveVerifierGuard, validateAuthorizationRequest } = await import('../src/runtime.js');
+
+  const server = express();
+  server.disable('x-powered-by');
+  let activeVerifierId = '';
+  let downstreamCalls = 0;
+  let lastAuthorized: { query: unknown; body: unknown } | undefined;
+
+  const listener = await new Promise<import('node:net').AddressInfo & { close: () => Promise<void> }>(resolve => {
+    const httpServer = server.listen(0, '127.0.0.1', () => {
+      const address = httpServer.address() as import('node:net').AddressInfo;
+      installRequestBoundaries(server, {
+        publicUrl: `http://127.0.0.1:${address.port}`,
+        hosted: false,
+        port: address.port,
+        apiKey: 'm'.repeat(32),
+      });
+      installActiveVerifierGuard(server, () => activeVerifierId);
+      server.post('/verifier/:verifierId/authorize', validateAuthorizationRequest, (request, response) => {
+        downstreamCalls++;
+        lastAuthorized = { query: { ...request.query }, body: request.body };
+        response.status(200).json({ ok: true });
+      });
+      resolve({ ...address, close: () => new Promise(done => httpServer.close(() => done())) });
+    });
+  });
+
+  try {
+    const origin = `http://127.0.0.1:${listener.port}`;
+    const sessionId = randomUUID();
+    const compactPlaceholder = 'hdr.ek.iv.ct.tag';
+    const directAgreementPlaceholder = 'hdr..iv.ct.tag';
+
+    const assertPrivate = (headers: Headers | Record<string, string | string[] | undefined>) => {
+      if (headers instanceof Headers) {
+        assert.equal(headers.get('cache-control'), 'no-store');
+        assert.equal(headers.get('referrer-policy'), 'no-referrer');
+      } else {
+        assert.equal(headers['cache-control'], 'no-store');
+        assert.equal(headers['referrer-policy'], 'no-referrer');
+      }
+    };
+
+    const sendRaw = (
+      path: string,
+      headers: string[],
+      body: string | Buffer,
+    ) => new Promise<{ status: number; headers: Record<string, string | string[] | undefined>; body: unknown }>((resolve, reject) => {
+      const req = httpRequest(`${origin}${path}`, {
+        method: 'POST',
+        headers: ['Host', new URL(origin).host, ...headers],
+      }, async res => {
+        const chunks: Buffer[] = [];
+        for await (const chunk of res) chunks.push(chunk);
+        resolve({ status: res.statusCode!, headers: res.headers, body: JSON.parse(Buffer.concat(chunks).toString()) });
+      });
+      req.on('error', reject);
+      req.end(body);
+    });
+
+    // Unknown or pre-init verifier IDs return 404 unknown_verifier even for malformed forms, bad charsets, or multiple Content-Type headers.
+    for (const [headers, body] of [
+      [{ 'content-type': 'application/x-www-form-urlencoded' }, 'garbage'],
+      [{ 'content-type': 'application/x-www-form-urlencoded; charset=utf-16' }, `response=${compactPlaceholder}`],
+      [{ 'content-type': 'application/x-www-form-urlencoded; charset=' }, `response=%ZZ`],
+    ] as const) {
+      const preInit = await fetch(`${origin}/verifier/active-verifier/authorize?session=${sessionId}`, { method: 'POST', headers, body });
+      assert.equal(preInit.status, 404);
+      assertPrivate(preInit.headers);
+      assert.deepEqual(await preInit.json(), { error: 'unknown_verifier' });
+    }
+    const unknownMultipleCt = await sendRaw(
+      `/verifier/${randomUUID()}/authorize?session=${sessionId}`,
+      ['Content-Type', 'application/x-www-form-urlencoded; charset=utf-8', 'Content-Type', 'application/x-www-form-urlencoded; charset=utf-16'],
+      `response=${compactPlaceholder}`,
+    );
+    assert.equal(unknownMultipleCt.status, 404);
+    assertPrivate(unknownMultipleCt.headers);
+    assert.deepEqual(unknownMultipleCt.body, { error: 'unknown_verifier' });
+
+    activeVerifierId = 'active-verifier';
+    const inactive = await fetch(`${origin}/verifier/${randomUUID()}/authorize?session=${sessionId}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: 'garbage',
+    });
+    assert.equal(inactive.status, 404);
+    assertPrivate(inactive.headers);
+    assert.deepEqual(await inactive.json(), { error: 'unknown_verifier' });
+    assert.equal(downstreamCalls, 0);
+
+    const activePath = `/verifier/${activeVerifierId}/authorize`;
+    const activeUrl = `${origin}${activePath}?session=${sessionId}`;
+
+    // Preserve JSON and 32 KiB limit contracts on the active verifier.
+    const malformedJson = await fetch(activeUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{',
+    });
+    assert.equal(malformedJson.status, 400);
+    assertPrivate(malformedJson.headers);
+    assert.deepEqual(await malformedJson.json(), { error: 'invalid_body' });
+
+    const validJson = await fetch(activeUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ response: directAgreementPlaceholder }),
+    });
+    assert.equal(validJson.status, 400);
+    assertPrivate(validJson.headers);
+    assert.deepEqual(await validJson.json(), { error: 'invalid_request' });
+
+    for (const [contentType, body] of [
+      ['application/x-www-form-urlencoded', `response=${'x'.repeat(33 * 1024)}`],
+      ['application/json', JSON.stringify({ response: 'x'.repeat(33 * 1024) })],
+    ] as const) {
+      const oversized = await fetch(activeUrl, { method: 'POST', headers: { 'content-type': contentType }, body });
+      assert.equal(oversized.status, 413, contentType);
+      assertPrivate(oversized.headers);
+      assert.deepEqual(await oversized.json(), { error: 'invalid_body' });
+    }
+    assert.equal(downstreamCalls, 0);
+
+    // Reject missing/unsupported media types, malformed Content-Type parameters, and empty/repeated/non-UTF-8 charsets.
+    for (const [label, contentType] of [
+      ['missing content-type', undefined],
+      ['text/plain', 'text/plain'],
+      ['iso-8859-1', 'application/x-www-form-urlencoded; charset=iso-8859-1'],
+      ['utf-16', 'application/x-www-form-urlencoded; charset=utf-16'],
+      ['utf-16le', 'application/x-www-form-urlencoded; charset=utf-16le'],
+      ['utf-32', 'application/x-www-form-urlencoded; charset=utf-32'],
+      ['unknown charset', 'application/x-www-form-urlencoded; charset=unknown-charset'],
+      ['empty charset', 'application/x-www-form-urlencoded; charset='],
+      ['empty quoted charset', 'application/x-www-form-urlencoded; charset=""'],
+      ['valueless charset', 'application/x-www-form-urlencoded; charset'],
+      ['repeated charset', 'application/x-www-form-urlencoded; charset=utf-8; CHARSET="UTF-8"'],
+      ['repeated charset utf-16', 'application/x-www-form-urlencoded; charset=utf-8; charset=utf-16'],
+      ['valueless param', 'application/x-www-form-urlencoded; foo'],
+      ['trailing chars after quote', 'application/x-www-form-urlencoded; charset="utf-8"extra'],
+      ['unclosed quote', 'application/x-www-form-urlencoded; charset="utf-8'],
+      ['comma media list', 'application/x-www-form-urlencoded; foo=1, text/plain'],
+    ] as const) {
+      const headers: Record<string, string> = contentType ? { 'content-type': contentType } : {};
+      const rejected = await fetch(activeUrl, { method: 'POST', headers, body: `response=${compactPlaceholder}` });
+      assert.equal(rejected.status, 400, label);
+      assertPrivate(rejected.headers);
+      assert.deepEqual(await rejected.json(), { error: 'invalid_request' }, label);
+    }
+
+    // Reject multiple Content-Type field lines.
+    for (const contentTypes of [
+      ['application/x-www-form-urlencoded; charset=utf-8', 'application/x-www-form-urlencoded; charset=utf-16'],
+      ['application/x-www-form-urlencoded', 'application/x-www-form-urlencoded'],
+      ['application/json', 'application/x-www-form-urlencoded'],
+    ]) {
+      const rejected = await sendRaw(
+        `${activePath}?session=${sessionId}`,
+        ['Content-Type', contentTypes[0], 'Content-Type', contentTypes[1]],
+        `response=${compactPlaceholder}`,
+      );
+      assert.equal(rejected.status, 400, contentTypes.join(' / '));
+      assertPrivate(rejected.headers);
+      assert.deepEqual(rejected.body, { error: 'invalid_request' });
+    }
+
+    // Reject invalid session query parameters and extra query parameters.
+    for (const query of [
+      '',
+      '?session=not-a-uuid',
+      `?session=${'a'.repeat(36)}`,
+      `?other=${sessionId}`,
+      `?session=${sessionId}&extra=1`,
+      `?session=${sessionId}&__proto__=1`,
+      `?session=${sessionId}&session=${sessionId}`,
+      `?session=${sessionId}&`,
+    ]) {
+      const rejected = await fetch(`${origin}${activePath}${query}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: `response=${compactPlaceholder}`,
+      });
+      assert.equal(rejected.status, 400, query || '<empty query>');
+      assertPrivate(rejected.headers);
+      assert.deepEqual(await rejected.json(), { error: 'invalid_request' }, query || '<empty query>');
+    }
+
+    // Reject malformed UTF-8, invalid percent-encoding, duplicate/extra form fields (including __proto__), empty response, and non-JWE strings.
+    const invalidBodies: Array<[string, string | Buffer<ArrayBuffer>]> = [
+      ['empty body', ''],
+      ['delimiter only', '&'],
+      ['empty response', 'response='],
+      ['valueless response', 'response'],
+      ['wrong field name', `other=${compactPlaceholder}`],
+      ['duplicate response', `response=${compactPlaceholder}&response=${compactPlaceholder}`],
+      ['encoded duplicate response', `%72esponse=${compactPlaceholder}&response=${compactPlaceholder}`],
+      ['extra field', `response=${compactPlaceholder}&extra=1`],
+      ['proto extra field', `response=${compactPlaceholder}&__proto__=def`],
+      ['constructor extra field', `response=${compactPlaceholder}&constructor=def`],
+      ['invalid percent hex', 'response=%ZZ'],
+      ['truncated percent', 'response=%2'],
+      ['trailing percent', 'response=%'],
+      ['percent invalid utf8 continuation', 'response=%C3%28'],
+      ['percent lone 0xff', 'response=%FF'],
+      ['percent overlong', 'response=%C0%AF'],
+      ['percent surrogate', 'response=%ED%A0%80'],
+      ['percent invalid utf8 in key', `%C3%28=${compactPlaceholder}`],
+      ['raw invalid continuation', Buffer.concat([Buffer.from('response='), Buffer.from([0xc3, 0x28])])],
+      ['raw lone 0xff', Buffer.concat([Buffer.from('response='), Buffer.from([0xff])])],
+      ['raw overlong', Buffer.concat([Buffer.from('response='), Buffer.from([0xc0, 0xaf])])],
+      ['raw utf-8 surrogate', Buffer.concat([Buffer.from('response='), Buffer.from([0xed, 0xa0, 0x80])])],
+      ['raw utf-16le bytes', Buffer.from(`response=${compactPlaceholder}`, 'utf16le')],
+      ['garbage string', 'response=garbage'],
+      ['unencrypted 3-part compact', 'response=hdr.payload.sig'],
+      ['4-part compact', 'response=a.b.c.d'],
+      ['6-part compact', 'response=a.b.c.d.e.f'],
+      ['empty ciphertext segment', 'response=a.b.c..e'],
+      ['empty tag segment', 'response=a.b.c.d.'],
+      ['empty header segment', 'response=.b.c.d.e'],
+      ['non-base64url plus', 'response=a+b.c.d.e.f'],
+      ['non-base64url slash', 'response=a/b.c.d.e.f'],
+      ['non-base64url equals', 'response=a=b.c.d.e.f'],
+      ['trailing newline', `response=${encodeURIComponent(directAgreementPlaceholder + '\n')}`],
+    ];
+    for (const [label, body] of invalidBodies) {
+      const rejected = await fetch(activeUrl, {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body,
+      });
+      assert.equal(rejected.status, 400, label);
+      assertPrivate(rejected.headers);
+      assert.deepEqual(await rejected.json(), { error: 'invalid_request' }, label);
+    }
+    assert.equal(downstreamCalls, 0);
+
+    // Accept valid omitted or UTF-8 Content-Type, single session UUID, single response parameter, and 5-part compact JWE placeholders.
+    const validCases = [
+      [activePath, 'application/x-www-form-urlencoded', compactPlaceholder],
+      [activePath, 'application/x-www-form-urlencoded; charset=utf-8', directAgreementPlaceholder],
+      [activePath, 'application/x-www-form-urlencoded; charset=UTF-8', directAgreementPlaceholder],
+      [activePath, 'application/x-www-form-urlencoded; CHARSET="Utf-8"', 'a-b_1.c_2.d-3.e_4.f-5'],
+      [`/verifier/${activeVerifierId}/AUTHORIZE/`, 'application/x-www-form-urlencoded; extension="example; charset=utf-16"; charset=utf-8', directAgreementPlaceholder],
+    ] as const;
+    for (const [path, contentType, responsePlaceholder] of validCases) {
+      const accepted = await fetch(`${origin}${path}?session=${sessionId}`, {
+        method: 'POST',
+        headers: { 'content-type': contentType },
+        body: new URLSearchParams({ response: responsePlaceholder }),
+      });
+      assert.equal(accepted.status, 200, `${path} ${contentType}`);
+      assertPrivate(accepted.headers);
+      assert.deepEqual(await accepted.json(), { ok: true });
+      assert.deepEqual(lastAuthorized, { query: { session: sessionId }, body: { response: responsePlaceholder } });
+    }
+    assert.equal(downstreamCalls, validCases.length);
+  } finally { await listener.close(); }
+});

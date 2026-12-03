@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { NestFactory } from '@nestjs/core';
 import { ExpressAdapter } from '@nestjs/platform-express';
 import { createRuntime, type Runtime } from './runtime.js';
+import { hasValidUtf8Charset } from './http.js';
 import type { Config } from './config.js';
 
 @Module({})
@@ -20,11 +21,6 @@ export async function createApplication(config: Config) {
   let checkFence: () => void = () => { throw Error('Not ready'); };
   const metrics = { requests: 0, errors: 0 };
   installRequestBoundaries(server, config, () => checkFence(), metrics);
-  // Reject legacy/plaintext submissions before any PEX path; generated requests use encrypted JARM.
-  server.post('/verifier/:verifierId/authorize', (request, response, next) => {
-    if (!request.is('application/x-www-form-urlencoded') || typeof request.query.session !== 'string' || !/^[a-f0-9-]{36}$/.test(request.query.session) || !request.body || Object.keys(request.body).length !== 1 || typeof request.body.response !== 'string') { response.status(400).json({ error: 'invalid_request' }); return; }
-    next();
-  });
   const runtime = await createRuntime(server, config);
   checkFence = runtime.fence.assert;
   server.get('/health/live', (_request, response) => response.json({ live: true }));
@@ -114,83 +110,21 @@ async function bounded<T>(work: Promise<T>, milliseconds: number): Promise<T> {
 }
 
 const CREDENTIAL_ENDPOINT_PATH = /^\/issuer\/[^/]+\/credential\/?$/i;
-
-const TOKEN_CHAR_REGEXP = /^[!#$%&'*+.^_`|~0-9A-Za-z-]$/;
-
-function skipHeaderOws(value: string, index: number) {
-  while (index < value.length) {
-    const code = value.charCodeAt(index);
-    if (code !== 0x20 && code !== 0x09) break;
-    index++;
-  }
-  return index;
-}
-
-function isHeaderTextByte(code: number) {
-  return code === 0x09 || (code >= 0x20 && code <= 0x7e) || (code >= 0x80 && code <= 0xff);
-}
-
-function hasValidCredentialCharset(contentType: string) {
-  let index = contentType.indexOf(';');
-  if (index === -1) return true;
-  let seenCharset = false;
-  while (index < contentType.length) {
-    if (contentType.charCodeAt(index) !== 0x3b) return false;
-    index = skipHeaderOws(contentType, index + 1);
-    if (index >= contentType.length) break;
-    if (contentType.charCodeAt(index) === 0x3b) continue;
-
-    const nameStart = index;
-    while (index < contentType.length && TOKEN_CHAR_REGEXP.test(contentType[index])) index++;
-    if (index === nameStart) return false;
-    const name = contentType.slice(nameStart, index).toLowerCase();
-
-    index = skipHeaderOws(contentType, index);
-    if (contentType.charCodeAt(index) !== 0x3d) return false;
-    index = skipHeaderOws(contentType, index + 1);
-    if (index >= contentType.length) return false;
-
-    let value = '';
-    if (contentType.charCodeAt(index) === 0x22) {
-      index++;
-      let closed = false;
-      while (index < contentType.length) {
-        const code = contentType.charCodeAt(index++);
-        if (code === 0x22) {
-          closed = true;
-          break;
-        }
-        if (code === 0x5c) {
-          if (index >= contentType.length) return false;
-          const escaped = contentType.charCodeAt(index++);
-          if (!isHeaderTextByte(escaped)) return false;
-          value += String.fromCharCode(escaped);
-          continue;
-        }
-        if (!isHeaderTextByte(code)) return false;
-        value += String.fromCharCode(code);
-      }
-      if (!closed) return false;
-    } else {
-      const valueStart = index;
-      while (index < contentType.length && TOKEN_CHAR_REGEXP.test(contentType[index])) index++;
-      if (index === valueStart) return false;
-      value = contentType.slice(valueStart, index);
-    }
-
-    index = skipHeaderOws(contentType, index);
-    if (index < contentType.length && contentType.charCodeAt(index) !== 0x3b) return false;
-
-    if (name === 'charset') {
-      if (seenCharset || value.toLowerCase() !== 'utf-8') return false;
-      seenCharset = true;
-    }
-  }
-  return true;
-}
+const AUTHORIZE_ENDPOINT_PATH = /^\/verifier\/[^/]+\/authorize\/?$/i;
 
 /** Install the bounded JSON and URL-encoded body parsers and error mapper. */
 export function installBodyParsers(server: express.Express) {
+  const authorizeRawParser = express.raw({ type: () => true, limit: '32kb' });
+  const authorizeFormParser = express.raw({ type: 'application/x-www-form-urlencoded', limit: '32kb' });
+  server.post(AUTHORIZE_ENDPOINT_PATH, (request, response, next) => {
+    const contentTypes = request.headersDistinct['content-type'];
+    if (contentTypes && contentTypes.length > 1) {
+      // Buffer raw bytes up to 32 KiB so unknown verifiers still hit the 404 guard before active-verifier 400 checks.
+      authorizeRawParser(request, response, next);
+      return;
+    }
+    authorizeFormParser(request, response, next);
+  });
   server.post(CREDENTIAL_ENDPOINT_PATH, (request, response, next) => {
     // Node's headers map can discard additional Content-Type field lines.
     const contentTypes = request.headersDistinct['content-type'];
@@ -204,7 +138,7 @@ export function installBodyParsers(server: express.Express) {
     limit: '32kb',
     verify(request, _response, body, encoding) {
       // Express resolves one encoding, so inspect the original header for invalid parameters or charsets.
-      if (encoding !== 'utf-8' || !hasValidCredentialCharset(request.headers['content-type'] ?? '') || !isUtf8(body)) {
+      if (encoding !== 'utf-8' || !hasValidUtf8Charset(request.headers['content-type'] ?? '') || !isUtf8(body)) {
         throw new Error('Invalid UTF-8 JSON');
       }
     },
@@ -257,8 +191,14 @@ export function installBodyParsers(server: express.Express) {
     // OpenID4VCI 1.0 §8.3.1.2 covers malformed JSON, charset, and UTF-8 failures before the issuer route.
     const malformedCredentialJson = status === 400 && isPost &&
       CREDENTIAL_ENDPOINT_PATH.test(request.path) && request.is('application/json');
+    const malformedAuthorizeForm = status === 400 && isPost &&
+      AUTHORIZE_ENDPOINT_PATH.test(request.path) && request.is('application/x-www-form-urlencoded');
     response.status(status).json({
-      error: malformedTokenBody ? 'invalid_request' : malformedCredentialJson ? 'invalid_credential_request' : 'invalid_body',
+      error: malformedTokenBody || malformedAuthorizeForm
+        ? 'invalid_request'
+        : malformedCredentialJson
+          ? 'invalid_credential_request'
+          : 'invalid_body',
     });
   }) as import('express').ErrorRequestHandler);
 }

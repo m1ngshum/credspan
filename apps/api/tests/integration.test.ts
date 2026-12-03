@@ -546,7 +546,7 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
       second = spawn(process.execPath, [new URL('../src/main.js', import.meta.url).pathname], { env: { ...configEnv, PORT: String(secondPort), ...overrides }, stdio: ['ignore', 'ignore', 'ignore'] });
       await waitFor(async () => (await fetch(`http://127.0.0.1:${secondPort}/api/roundtrips/${first.sessionId}`, { headers: management })).ok);
     };
-    await t.test('direct_post.jwt rejects JSON without consuming the presentation attempt', async () => {
+    await t.test('direct_post.jwt rejects invalid envelopes without consuming the presentation attempt', async () => {
       const flow = await create(), request = await requestData(flow);
       const built = await walletPost(`/wallet/${walletId}/credentials/present/build-vp-token`, { requestUrl: flow.request, selectedCredentialIds: { membership: credentialIds } });
       const vpToken = typeof built.vpToken === 'string' ? JSON.parse(built.vpToken) : built.vpToken;
@@ -556,6 +556,22 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
       assert.equal(rejected.status, 400);
       assertPrivateHeaders(rejected);
       assert.deepEqual(await rejected.json(), { error: 'invalid_request' });
+      for (const [label, path, headers, body] of [
+        ['iso-8859-1 charset', callback.pathname + callback.search, { 'content-type': 'application/x-www-form-urlencoded; charset=iso-8859-1' }, 'response=hdr..iv.ct.tag'],
+        ['utf-16 charset', callback.pathname + callback.search, { 'content-type': 'application/x-www-form-urlencoded; charset=utf-16' }, 'response=hdr..iv.ct.tag'],
+        ['__proto__ extra field', callback.pathname + callback.search, { 'content-type': 'application/x-www-form-urlencoded' }, 'response=hdr..iv.ct.tag&__proto__=def'],
+        ['duplicate response field', callback.pathname + callback.search, { 'content-type': 'application/x-www-form-urlencoded' }, 'response=hdr..iv.ct.tag&response=hdr..iv.ct.tag'],
+        ['extra query parameter', `${callback.pathname}${callback.search}&extra=1`, { 'content-type': 'application/x-www-form-urlencoded' }, 'response=hdr..iv.ct.tag'],
+        ['invalid percent encoding', callback.pathname + callback.search, { 'content-type': 'application/x-www-form-urlencoded' }, 'response=%ZZ'],
+        ['malformed UTF-8 bytes', callback.pathname + callback.search, { 'content-type': 'application/x-www-form-urlencoded' }, Buffer.concat([Buffer.from('response='), Buffer.from([0xc3, 0x28])])],
+        ['empty response', callback.pathname + callback.search, { 'content-type': 'application/x-www-form-urlencoded' }, 'response='],
+        ['unencrypted 3-part compact', callback.pathname + callback.search, { 'content-type': 'application/x-www-form-urlencoded' }, 'response=hdr.payload.sig'],
+      ] as const) {
+        const badEnvelope = await fetch(origin + path, { method: 'POST', headers, body });
+        assert.equal(badEnvelope.status, 400, label);
+        assertPrivateHeaders(badEnvelope);
+        assert.deepEqual(await badEnvelope.json(), { error: 'invalid_request' }, label);
+      }
       assert.equal((await submit(request.response_uri, response)).status, 200);
       assert.equal((await status(flow.sessionId)).cryptographicState, 'ResponseVerified');
     });
