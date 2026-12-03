@@ -16,54 +16,9 @@ class SandboxModule {}
 export async function createApplication(config: Config) {
   const server = express();
   server.disable('x-powered-by');
-  const canonical = new URL(config.publicUrl);
-  const origins = new Set(config.hosted ? [config.publicUrl] : [config.publicUrl, `${canonical.protocol}//127.0.0.1:${canonical.port || (canonical.protocol === 'https:' ? '443' : '80')}`, `${canonical.protocol}//localhost:${canonical.port || (canonical.protocol === 'https:' ? '443' : '80')}`, `http://127.0.0.1:${config.port}`, `http://localhost:${config.port}`, ...(config.consoleDevOrigin ? [config.consoleDevOrigin] : [])]);
-  const hosts = new Set([...origins].map(origin => new URL(origin).host));
-  server.use((request, response, next) => {
-    // Match the mounted Credo credential routes and Express aliases before any early rejection.
-    if (/^\/(?:api|verifier|issuer\/[^/]+\/(?:offers|token|nonce|credential))(?:\/|$)/i.test(request.path)) {
-      response.setHeader('Cache-Control', 'no-store');
-      response.setHeader('Referrer-Policy', 'no-referrer');
-    }
-    if (config.hosted && request.headers.host === 'healthcheck.railway.app' && request.method === 'GET' && request.originalUrl === '/health/ready' && request.headers.origin === undefined) { next(); return; }
-    if (!request.headers.host || !hosts.has(request.headers.host.toLowerCase())) { response.status(421).json({ error: 'invalid_host' }); return; }
-    if (request.headers.origin !== undefined && !origins.has(request.headers.origin)) { response.status(403).json({ error: 'invalid_origin' }); return; }
-    next();
-  });
   let checkFence: () => void = () => { throw Error('Not ready'); };
   const metrics = { requests: 0, errors: 0 };
-  server.use((request, response, next) => {
-    const guarded = /^\/(api|issuer|verifier|status-lists|\.well-known)(\/|$)/i.test(request.path);
-    const started = performance.now();
-    response.on('finish', () => {
-      metrics.requests++; if (response.statusCode >= 400) metrics.errors++;
-      if (process.env.CREDSPAN_TELEMETRY === '1') console.log(JSON.stringify({ event: 'http', operation: guarded ? 'credential-api' : 'other', method: ['GET', 'POST', 'HEAD'].includes(request.method) ? request.method : 'OTHER', status: response.statusCode, durationMs: Math.round(performance.now() - started) }));
-    });
-    if (!guarded) { next(); return; }
-    try { checkFence(); } catch { response.status(503).json({ error: 'deployment_fenced' }); return; }
-    const end = response.end.bind(response) as (...args: any[]) => typeof response;
-    response.end = (...args: any[]) => {
-      try { checkFence(); } catch {
-        if (response.headersSent) { response.destroy(); return response; }
-        for (const header of ['Content-Length', 'Location', 'WWW-Authenticate']) response.removeHeader(header);
-        response.statusCode = 503; response.setHeader('Content-Type', 'application/json'); response.setHeader('Cache-Control', 'no-store');
-        return end(JSON.stringify({ error: 'deployment_fenced' }));
-      }
-      return end(...args);
-    };
-    next();
-  });
-  installBodyParsers(server);
-  server.use('/api', (request, response, next) => {
-    const authorizationCount = request.rawHeaders.filter((_value, index) => index % 2 === 0 && request.rawHeaders[index].toLowerCase() === 'authorization').length;
-    const bearer = request.headers.authorization?.match(/^Bearer +([^ ]+)$/i);
-    if (authorizationCount === 1 && bearer) {
-      const supplied = Buffer.from(bearer[1]);
-      const expected = Buffer.from(config.apiKey);
-      if (supplied.length === expected.length && timingSafeEqual(supplied, expected)) { next(); return; }
-    }
-    response.set('WWW-Authenticate', 'Bearer realm="credspan-management"').status(401).json({ error: 'unauthorized' });
-  });
+  installRequestBoundaries(server, config, () => checkFence(), metrics);
   // Reject legacy/plaintext submissions before any PEX path; generated requests use encrypted JARM.
   server.post('/verifier/:verifierId/authorize', (request, response, next) => {
     if (!request.is('application/x-www-form-urlencoded') || typeof request.query.session !== 'string' || !/^[a-f0-9-]{36}$/.test(request.query.session) || !request.body || Object.keys(request.body).length !== 1 || typeof request.body.response !== 'string') { response.status(400).json({ error: 'invalid_request' }); return; }
@@ -91,6 +46,62 @@ export async function createApplication(config: Config) {
     await app.init();
     return { app, runtime, async close() { await app.close(); await runtime.close(); } };
   } catch (error) { await runtime.close(); throw error; }
+}
+
+/** Install host/origin, maintenance fencing, management Bearer auth, and body parser middleware in order. */
+export function installRequestBoundaries(
+  server: express.Express,
+  config: Pick<Config, 'publicUrl' | 'hosted' | 'port' | 'apiKey'> & Partial<Pick<Config, 'consoleDevOrigin'>>,
+  checkFence: () => void = () => {},
+  metrics = { requests: 0, errors: 0 },
+) {
+  const canonical = new URL(config.publicUrl);
+  const origins = new Set(config.hosted ? [config.publicUrl] : [config.publicUrl, `${canonical.protocol}//127.0.0.1:${canonical.port || (canonical.protocol === 'https:' ? '443' : '80')}`, `${canonical.protocol}//localhost:${canonical.port || (canonical.protocol === 'https:' ? '443' : '80')}`, `http://127.0.0.1:${config.port}`, `http://localhost:${config.port}`, ...(config.consoleDevOrigin ? [config.consoleDevOrigin] : [])]);
+  const hosts = new Set([...origins].map(origin => new URL(origin).host));
+  server.use((request, response, next) => {
+    // Match the mounted Credo credential routes and Express aliases before any early rejection.
+    if (/^\/(?:api|verifier|issuer\/[^/]+\/(?:offers|token|nonce|credential))(?:\/|$)/i.test(request.path)) {
+      response.setHeader('Cache-Control', 'no-store');
+      response.setHeader('Referrer-Policy', 'no-referrer');
+    }
+    if (config.hosted && request.headers.host === 'healthcheck.railway.app' && request.method === 'GET' && request.originalUrl === '/health/ready' && request.headers.origin === undefined) { next(); return; }
+    if (!request.headers.host || !hosts.has(request.headers.host.toLowerCase())) { response.status(421).json({ error: 'invalid_host' }); return; }
+    if (request.headers.origin !== undefined && !origins.has(request.headers.origin)) { response.status(403).json({ error: 'invalid_origin' }); return; }
+    next();
+  });
+  server.use((request, response, next) => {
+    const guarded = /^\/(api|issuer|verifier|status-lists|\.well-known)(\/|$)/i.test(request.path);
+    const started = performance.now();
+    response.on('finish', () => {
+      metrics.requests++; if (response.statusCode >= 400) metrics.errors++;
+      if (process.env.CREDSPAN_TELEMETRY === '1') console.log(JSON.stringify({ event: 'http', operation: guarded ? 'credential-api' : 'other', method: ['GET', 'POST', 'HEAD'].includes(request.method) ? request.method : 'OTHER', status: response.statusCode, durationMs: Math.round(performance.now() - started) }));
+    });
+    if (!guarded) { next(); return; }
+    try { checkFence(); } catch { response.status(503).json({ error: 'deployment_fenced' }); return; }
+    const end = response.end.bind(response) as (...args: any[]) => typeof response;
+    response.end = (...args: any[]) => {
+      try { checkFence(); } catch {
+        if (response.headersSent) { response.destroy(); return response; }
+        for (const header of ['Content-Length', 'Location', 'WWW-Authenticate']) response.removeHeader(header);
+        response.statusCode = 503; response.setHeader('Content-Type', 'application/json'); response.setHeader('Cache-Control', 'no-store');
+        return end(JSON.stringify({ error: 'deployment_fenced' }));
+      }
+      return end(...args);
+    };
+    next();
+  });
+  // Authenticate management requests after host, origin, and maintenance checks and before body parsing.
+  server.use('/api', (request, response, next) => {
+    const authorizationCount = request.rawHeaders.filter((_value, index) => index % 2 === 0 && request.rawHeaders[index].toLowerCase() === 'authorization').length;
+    const bearer = request.headers.authorization?.match(/^Bearer +([^ ]+)$/i);
+    if (authorizationCount === 1 && bearer) {
+      const supplied = Buffer.from(bearer[1]);
+      const expected = Buffer.from(config.apiKey);
+      if (supplied.length === expected.length && timingSafeEqual(supplied, expected)) { next(); return; }
+    }
+    response.set('WWW-Authenticate', 'Bearer realm="credspan-management"').status(401).json({ error: 'unauthorized' });
+  });
+  installBodyParsers(server);
 }
 
 async function bounded<T>(work: Promise<T>, milliseconds: number): Promise<T> {

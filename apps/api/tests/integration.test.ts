@@ -133,6 +133,40 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
       }
       const duplicateStatus = await new Promise<number>(resolve => { const req = httpRequest(`${origin}/api/roundtrips`, { method: 'POST', headers: ['Authorization', `Bearer ${apiKey}`, 'Authorization', `Bearer ${apiKey}`, 'Content-Type', 'application/json', 'Content-Length', '2'] }, res => { res.resume(); resolve(res.statusCode!); }); req.end('{}'); });
       assert.ok([400, 401].includes(duplicateStatus), 'Duplicate authorization must be rejected by the HTTP parser or authentication boundary');
+      const oversizedManagementBody = JSON.stringify({ padding: 'x'.repeat(33 * 1024) });
+      for (const [path, headers, body] of [
+        ['/api/presentation-requests', { 'content-type': 'application/json' }, '{'],
+        ['/API/issuance-sessions', { 'content-type': 'application/json; charset=iso-8859-1' }, '{}'],
+        ['/api/presentation-requests', { 'content-type': 'application/json' }, oversizedManagementBody],
+        ['/api/presentation-requests', { 'content-type': 'application/json', authorization: `Bearer x${apiKey.slice(1)}` }, '{'],
+      ] as const) {
+        const response = await fetch(origin + path, { method: 'POST', headers, body });
+        assert.equal(response.status, 401, path);
+        assert.equal(response.headers.get('www-authenticate'), 'Bearer realm="credspan-management"');
+        assertPrivateHeaders(response);
+        assert.deepEqual(await response.json(), { error: 'unauthorized' });
+      }
+      for (const [contentType, body] of [
+        ['application/json', '{'],
+        ['application/json; charset=iso-8859-1', '{}'],
+      ] as const) {
+        const badBody = await fetch(`${origin}/api/presentation-requests`, {
+          method: 'POST',
+          headers: { authorization: `Bearer ${apiKey}`, 'content-type': contentType },
+          body,
+        });
+        assert.equal(badBody.status, 400, contentType);
+        assertPrivateHeaders(badBody);
+        assert.deepEqual(await badBody.json(), { error: 'invalid_body' });
+      }
+      const oversizedManagement = await fetch(`${origin}/api/presentation-requests`, {
+        method: 'POST',
+        headers: management,
+        body: oversizedManagementBody,
+      });
+      assert.equal(oversizedManagement.status, 413);
+      assertPrivateHeaders(oversizedManagement);
+      assert.deepEqual(await oversizedManagement.json(), { error: 'invalid_body' });
       for (const body of [{ version: 'v1.draft21' }, { presentationExchange: {} }, { format: 'jwt_vc_json' }, { name: 'real subject' }, []]) assert.equal((await post('/api/roundtrips', body)).status, 400);
     });
     await t.test('credential endpoint requires JSON for unencrypted requests', async () => {
