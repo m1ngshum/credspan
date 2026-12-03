@@ -152,9 +152,14 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
       const path = `/issuer/${application!.runtime.identity.issuerId}/credential`;
       const body = { credential_configuration_id: 'membership', wallet_extension: { version: 1 } };
       const headers = { 'content-type': 'application/json' };
-      const response = await post(path, body, headers);
-      assert.equal(response.status, 400);
-      assert.deepEqual(await response.json(), { error: 'invalid_proof' });
+      for (const rawBody of [
+        JSON.stringify(body),
+        '{"credential_configuration_id":"membership","wallet_extension":{"version":1,"version":2}}',
+      ]) {
+        const response = await fetch(origin + path, { method: 'POST', headers, body: rawBody });
+        assert.equal(response.status, 400);
+        assert.deepEqual(await response.json(), { error: 'invalid_proof' });
+      }
       for (const parameter of ['credential_identifier', 'credential_response_encryption']) {
         const unsupported = await post(path, { ...body, [parameter]: 'unsupported' }, headers);
         assert.equal(unsupported.status, 400);
@@ -171,7 +176,6 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
         '{"credential_configuration_id":"membership","proofs":{"jwt":["p"],"jwt":["q"]}}',
         '{"credential_configuration_id":"membership","wallet_extension":1,"wallet_extension":2}',
         '{"credential_configuration_id":"membership","__proto__":1,"\\u005f_proto__":2}',
-        '{"credential_configuration_id":"membership","wallet_extension":{"version":1,"version":2}}',
       ]) {
         const response = await fetch(origin + path, { method: 'POST', headers, body: rawBody });
         assert.equal(response.status, 400, rawBody);

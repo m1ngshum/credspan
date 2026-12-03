@@ -128,8 +128,8 @@ test('hosted profile permits only the fixed HTTPS origin with native verify-full
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
 
-test('JSON duplicate member detection catches top-level, nested, escaped and encoded repeats', async () => {
-  const { hasDuplicateJsonBody, hasDuplicateJsonMembers } = await import('../src/app.js');
+test('JSON duplicate member detection checks top-level and proof member names', async () => {
+  const { hasDuplicateJsonMembers } = await import('../src/app.js');
   for (const duplicate of [
     '{"a":1,"a":2}',
     '{"a":1,"a":1}',
@@ -137,8 +137,6 @@ test('JSON duplicate member detection catches top-level, nested, escaped and enc
     '{"\\uD83D\\uDE00":1,"😀":2}',
     '{"__proto__":1,"\\u005f_proto__":2}',
     '{"credential_configuration_id":"membership","proofs":{"jwt":["a"],"jwt":["b"]}}',
-    '{"credential_configuration_id":"membership","wallet_extension":{"version":1,"version":2}}',
-    '{"credential_configuration_id":"membership","items":[{"k":1,"k":2}]}',
     '{"a":{},"a":{}}',
     '{"a":[],"a":[]}',
   ]) assert.equal(hasDuplicateJsonMembers(duplicate), true, duplicate);
@@ -148,26 +146,14 @@ test('JSON duplicate member detection catches top-level, nested, escaped and enc
     '{}',
     '{"a":{"b":1},"b":2}',
     '{"items":[{"b":1},{"b":2}]}',
+    '{"credential_configuration_id":"membership","wallet_extension":{"version":1,"version":2}}',
+    '{"credential_configuration_id":"membership","items":[{"k":1,"k":2}]}',
     '{"constructor":1,"toString":2,"hasOwnProperty":3}',
     '{"a":"{\\"b\\":1,\\"b\\":2}","b":"tail\\\\"}',
-    '['.repeat(16_000) + ']'.repeat(16_000),
+    '{"extension":' + '['.repeat(16_000) + ']'.repeat(16_000) + '}',
     '{',
     '{"a":',
   ]) assert.equal(hasDuplicateJsonMembers(unique), false, unique);
-
-  assert.equal(hasDuplicateJsonBody(Buffer.from('\uFEFF{"a":1,"a":2}', 'utf8'), 'utf-8'), true);
-  assert.equal(hasDuplicateJsonBody(Buffer.from('{"a":1,"a":2}', 'utf16le'), 'utf-16'), true);
-  const utf16Be = Buffer.from('\uFEFF{"a":1,"a":2}', 'utf16le');
-  utf16Be.swap16();
-  assert.equal(hasDuplicateJsonBody(utf16Be, 'utf-16'), true);
-  assert.equal(hasDuplicateJsonBody(utf16Be, 'utf-16be'), true);
-  const utf32Le = Buffer.concat(Array.from('{"a":1,"a":2}', char => {
-    const buf = Buffer.alloc(4);
-    buf.writeUInt32LE(char.codePointAt(0)!, 0);
-    return buf;
-  }));
-  assert.equal(hasDuplicateJsonBody(utf32Le, 'utf-32'), true);
-  assert.equal(hasDuplicateJsonBody(Buffer.from('{"a":1,"b":2}', 'utf8'), 'utf-8'), false);
 });
 
 test('credential JSON parsing boundary rejects repeated members while preserving limits and ignored extensions', async () => {
@@ -199,7 +185,6 @@ test('credential JSON parsing boundary rejects repeated members while preserving
       ['/issuer/active/credential', '{"credential_configuration_id":"membership","proofs":{"jwt":["p"],"jwt":["q"]}}', 'application/json'],
       ['/issuer/active/credential', '{"credential_configuration_id":"membership","proofs":{"jwt":["p"]},"wallet_extension":1,"wallet_extension":2}', 'application/json'],
       ['/issuer/active/credential', '{"credential_configuration_id":"membership","proofs":{"jwt":["p"]},"__proto__":1,"\\u005f_proto__":2}', 'application/json'],
-      ['/issuer/active/credential', '{"credential_configuration_id":"membership","proofs":{"jwt":["p"]},"wallet_extension":{"a":1,"a":2}}', 'application/json'],
       ['/issuer/active/CrEdEnTiAl/', '{"credential_configuration_id":"membership","credential_configuration_id":"membership","proofs":{"jwt":["p"]}}', 'application/json'],
       ['/issuer/active/credential', '{', 'application/json'],
       ['/issuer/active/credential', '', 'application/json'],
@@ -212,14 +197,6 @@ test('credential JSON parsing boundary rejects repeated members while preserving
       assert.equal(response.status, 400, `${path} ${body}`);
       assert.deepEqual(await response.json(), { error: 'invalid_credential_request' });
     }
-    const utf16Response = await fetch(`${origin}/issuer/active/credential`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json; charset=utf-16', authorization: 'Bearer synthetic-token' },
-      body: Buffer.from('{"credential_configuration_id":"membership","credential_configuration_id":"membership","proofs":{"jwt":["p"]}}', 'utf16le'),
-    });
-    assert.equal(utf16Response.status, 400);
-    assert.deepEqual(await utf16Response.json(), { error: 'invalid_credential_request' });
-
     const oversized = await fetch(`${origin}/issuer/active/credential`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', authorization: 'Bearer synthetic-token' },
@@ -229,19 +206,50 @@ test('credential JSON parsing boundary rejects repeated members while preserving
     assert.deepEqual(await oversized.json(), { error: 'invalid_body' });
     assert.equal(downstreamCalls, 0);
 
-    const validResponse = await fetch(`${origin}/issuer/active/credential`, {
+    const path = `${origin}/issuer/active/credential`;
+    const repeated = '{"credential_configuration_id":"membership","credential_configuration_id":"membership","proofs":{"jwt":["p"]}}';
+    const valid = '{"credential_configuration_id":"membership","proofs":{"jwt":["synthetic-proof"]},"wallet_extension":{"version":1,"version":2},"other_extension":[{"version":3,"version":4}]}';
+    const utf32 = (text: string) => {
+      const codePoints = Array.from(text, char => char.codePointAt(0)!);
+      const buffer = Buffer.alloc(4 * codePoints.length);
+      codePoints.forEach((codePoint, index) => buffer.writeUInt32LE(codePoint, 4 * index));
+      return buffer;
+    };
+    const encodings = [
+      ['utf-8', (text: string) => Buffer.from(text, 'utf8')],
+      ['utf-8', (text: string) => Buffer.from('\uFEFF' + text, 'utf8')],
+      ['utf-16', (text: string) => Buffer.from(text, 'utf16le')],
+      ['utf-16', (text: string) => Buffer.from(text, 'utf16le').swap16()],
+      ['utf-16', (text: string) => Buffer.from('\uFEFF' + text, 'utf16le').swap16()],
+      ['utf-16be', (text: string) => Buffer.from('\uFEFF' + text, 'utf16le').swap16()],
+      ['utf-32', utf32],
+      ['utf-32', (text: string) => utf32(text).swap32()],
+    ] as const;
+    for (const [charset, encode] of encodings) {
+      const headers = { 'content-type': `application/json; charset=${charset}`, authorization: 'Bearer synthetic-token' };
+      const rejected = await fetch(path, { method: 'POST', headers, body: encode(repeated) });
+      assert.equal(rejected.status, 400, charset);
+      assert.deepEqual(await rejected.json(), { error: 'invalid_credential_request' });
+    }
+    assert.equal(downstreamCalls, 0);
+
+    for (const [charset, encode] of encodings) {
+      const headers = { 'content-type': `application/json; charset=${charset}`, authorization: 'Bearer synthetic-token' };
+      const accepted = await fetch(path, { method: 'POST', headers, body: encode(valid) });
+      assert.equal(accepted.status, 200, charset);
+      await accepted.json();
+      assert.deepEqual(lastBody, { credential_configuration_id: 'membership', proofs: { jwt: ['synthetic-proof'] } });
+    }
+    assert.equal(downstreamCalls, encodings.length);
+
+    const unsupported = await fetch(path, {
       method: 'POST',
-      headers: { 'content-type': 'application/json', authorization: 'Bearer synthetic-token' },
-      body: JSON.stringify({
-        credential_configuration_id: 'membership',
-        proofs: { jwt: ['synthetic-proof'] },
-        wallet_extension: { version: 1 },
-        other_extension: { version: 2 },
-      }),
+      headers: { 'content-type': 'application/json; charset=iso-8859-1', authorization: 'Bearer synthetic-token' },
+      body: valid,
     });
-    assert.equal(validResponse.status, 200);
-    assert.equal(downstreamCalls, 1);
-    assert.deepEqual(lastBody, { credential_configuration_id: 'membership', proofs: { jwt: ['synthetic-proof'] } });
+    assert.equal(unsupported.status, 400);
+    assert.deepEqual(await unsupported.json(), { error: 'invalid_body' });
+    assert.equal(downstreamCalls, encodings.length);
 
     const unrelated = await fetch(`${origin}/api/other`, {
       method: 'POST',

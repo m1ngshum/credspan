@@ -103,14 +103,33 @@ const CREDENTIAL_ENDPOINT_PATH = /^\/issuer\/[^/]+\/credential\/?$/i;
 
 /** Install the bounded JSON and URL-encoded body parsers and error mapper. */
 export function installBodyParsers(server: express.Express) {
+  server.post(CREDENTIAL_ENDPOINT_PATH, express.text({
+    type: 'application/json',
+    limit: '32kb',
+    verify(_request, _response, _body, encoding) {
+      // Keep the JSON parser's UTF charset restriction and let Express decode once.
+      if (!encoding.startsWith('utf-')) throw new Error('Unsupported JSON charset');
+    },
+  }), (request, response, next) => {
+    const text = request.body;
+    if (typeof text !== 'string') { next(); return; }
+    if (hasDuplicateJsonMembers(text)) {
+      response.status(400).json({ error: 'invalid_credential_request' });
+      return;
+    }
+    try {
+      request.body = JSON.parse(text);
+    } catch {
+      response.status(400).json({ error: 'invalid_credential_request' });
+      return;
+    }
+    response.locals.credentialJsonValid = true;
+    next();
+  });
   server.use(express.json({
     limit: '32kb',
-    verify(request, response, body, encoding) {
-      if (request.method === 'POST' && CREDENTIAL_ENDPOINT_PATH.test((request as express.Request).path)) {
-        // Detect repeated JSON member names before JSON.parse collapses them.
-        (response as express.Response).locals.credentialJsonValid = !hasDuplicateJsonBody(body, encoding);
-      }
-    },
+    // Retain buffered decoding for JSON requests to the other routes.
+    verify() {},
   }), express.urlencoded({
     extended: false,
     limit: '32kb',
@@ -144,36 +163,6 @@ export function installBodyParsers(server: express.Express) {
       error: malformedTokenBody ? 'invalid_request' : malformedCredentialJson ? 'invalid_credential_request' : 'invalid_body',
     });
   }) as import('express').ErrorRequestHandler);
-}
-
-/** Decode a raw JSON buffer using the request charset and report duplicate object keys. */
-export function hasDuplicateJsonBody(body: Buffer, encoding?: string): boolean {
-  const text = decodeJsonText(body, encoding);
-  return text === undefined ? true : hasDuplicateJsonMembers(text);
-}
-
-function decodeJsonText(body: Buffer, encoding = 'utf-8'): string | undefined {
-  const charset = encoding.toLowerCase();
-  if (charset === 'utf-8' || charset === 'utf8') return new TextDecoder('utf-8').decode(body);
-  if (charset === 'utf-16le' || charset === 'utf-16be') return new TextDecoder(charset).decode(body);
-  if (charset === 'utf-16') {
-    const bigEndian = body.length >= 2 && body[0] === 0xfe && body[1] === 0xff;
-    return new TextDecoder(bigEndian ? 'utf-16be' : 'utf-16le').decode(body);
-  }
-  if (charset === 'utf-32' || charset === 'utf-32le' || charset === 'utf-32be') {
-    const bigEndian = charset === 'utf-32be' ||
-      (charset === 'utf-32' && body.length >= 4 && body[0] === 0 && body[1] === 0 && body[2] === 0xfe && body[3] === 0xff);
-    let text = '';
-    for (let offset = 0; offset + 4 <= body.length; offset += 4) {
-      const codePoint = bigEndian ? body.readUInt32BE(offset) : body.readUInt32LE(offset);
-      if (offset === 0 && codePoint === 0xfeff) continue;
-      text += codePoint <= 0x10ffff && (codePoint < 0xd800 || codePoint > 0xdfff)
-        ? String.fromCodePoint(codePoint)
-        : '\ufffd';
-    }
-    return text;
-  }
-  return undefined;
 }
 
 function skipWhitespace(text: string, index: number) {
@@ -218,10 +207,11 @@ function isPrimitiveChar(code: number) {
     code === 0x2d || code === 0x2b || code === 0x2e;
 }
 
-/** Return true when any JSON object in the document repeats a decoded member name. */
+/** Reject repeated Credential Request parameter names and repeated members within proofs. */
 export function hasDuplicateJsonMembers(text: string): boolean {
   let index = skipWhitespace(text, 0);
-  if (index >= text.length) return false;
+  if (text.charCodeAt(index) !== 0x7b) return false;
+  let inspectProofs = false;
 
   const stack: Array<{ kind: 'object'; keys: Set<string> } | { kind: 'array' }> = [];
   let state: 'value' | 'key' | 'afterValue' = 'value';
@@ -267,12 +257,16 @@ export function hasDuplicateJsonMembers(text: string): boolean {
       if (index >= text.length || text.charCodeAt(index) !== 0x22) return false;
       const end = scanStringEnd(text, index);
       if (end === -1) return false;
-      const key = decodeJsonString(text, index, end);
-      if (key === undefined) return false;
       const top = stack[stack.length - 1];
       if (!top || top.kind !== 'object') return false;
-      if (top.keys.has(key)) return true;
-      top.keys.add(key);
+      if (stack.length === 1 || inspectProofs) {
+        const key = decodeJsonString(text, index, end);
+        if (key === undefined) return false;
+        if (top.keys.has(key)) return true;
+        top.keys.add(key);
+        // Traverse other values for structure without inspecting their member names.
+        if (stack.length === 1) inspectProofs = key === 'proofs';
+      }
       index = skipWhitespace(text, end);
       if (index >= text.length || text.charCodeAt(index) !== 0x3a) return false;
       index++;
