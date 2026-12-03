@@ -1,4 +1,5 @@
 import 'reflect-metadata';
+import { isUtf8 } from 'node:buffer';
 import { timingSafeEqual } from 'node:crypto';
 import express from 'express';
 import { Module } from '@nestjs/common';
@@ -119,9 +120,9 @@ export function installBodyParsers(server: express.Express) {
   server.post(CREDENTIAL_ENDPOINT_PATH, express.text({
     type: 'application/json',
     limit: '32kb',
-    verify(_request, _response, _body, encoding) {
-      // Keep the JSON parser's UTF charset restriction and let Express decode once.
-      if (!encoding.startsWith('utf-')) throw new Error('Unsupported JSON charset');
+    verify(_request, _response, body, encoding) {
+      // OpenID4VCI 1.0 and RFC 8259 require UTF-8 JSON; reject conflicting charsets and invalid bytes before decoding.
+      if (encoding !== 'utf-8' || !isUtf8(body)) throw new Error('Invalid UTF-8 JSON');
     },
   }), (request, response, next) => {
     const text = request.body;
@@ -169,8 +170,8 @@ export function installBodyParsers(server: express.Express) {
     const isPost = request.method === 'POST';
     // RFC 6749 §5.2 applies even when body parsing fails before the token handler.
     const malformedTokenBody = status === 400 && isPost && /^\/issuer\/[^/]+\/token\/?$/i.test(request.path);
-    // OpenID4VCI 1.0 §8.3.1.2 also covers malformed JSON rejected before the issuer route.
-    const malformedCredentialJson = error?.type === 'entity.parse.failed' && isPost &&
+    // OpenID4VCI 1.0 §8.3.1.2 covers malformed JSON, charset, and UTF-8 failures before the issuer route.
+    const malformedCredentialJson = status === 400 && isPost &&
       CREDENTIAL_ENDPOINT_PATH.test(request.path) && request.is('application/json');
     response.status(status).json({
       error: malformedTokenBody ? 'invalid_request' : malformedCredentialJson ? 'invalid_credential_request' : 'invalid_body',
