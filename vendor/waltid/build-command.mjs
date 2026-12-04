@@ -23,6 +23,7 @@ const classifications = [
   ['disk-space', /no space left on device/i],
   ['gradle-daemon', /daemon disappeared|daemon.*unexpectedly/i],
   ['docker-daemon', /cannot connect to the Docker daemon|error during connect/i],
+  ['apt-package-not-found', /\bE:\s*(?:Version\s+'[^']+'\s+for\s+'[^']+'\s+was not found|Unable to locate package|Package\s+'[^']+'\s+has no installation candidate)/i],
   ['process-killed-message', /\bkilled\b|terminated by signal/i],
 ];
 function tail(stream, text) {

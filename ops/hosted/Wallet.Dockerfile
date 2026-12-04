@@ -15,7 +15,7 @@ RUN sed -n 's|^CLASSPATH=||p' waltid-services/waltid-wallet-api2/build/install/w
 
 
 FROM --platform=linux/amd64 waltid/wallet-api2:1.2.1@sha256:7937cfe2450e5521e272615179baef66f805459df391f2321b2f20ad92468614
-RUN sed -i 's|http://|https://|g' /etc/apt/sources.list.d/ubuntu.sources && apt-get -o Acquire::Retries=0 update && apt-get -o Acquire::Retries=0 install -y --no-install-recommends apt=3.2.1ubuntu0.1 libapt-pkg7.0=3.2.1ubuntu0.1 libc6=2.43-2ubuntu2.7 libc-bin=2.43-2ubuntu2.7 libc-gconv-modules-extra=2.43-2ubuntu2.7 locales=2.43-2ubuntu2.7 libpcre2-8-0=10.46-1ubuntu0.1 perl-base=5.40.1-7ubuntu0.4 && rm -rf /var/lib/apt/lists/* /app /usr/bin/pebble && mkdir -p /app/libs
+RUN sed -i 's|http://|https://|g' /etc/apt/sources.list.d/ubuntu.sources && apt-get -o Acquire::Retries=0 update && apt-get -o Acquire::Retries=0 install -y --no-install-recommends apt=3.2.1ubuntu0.1 libapt-pkg7.0=3.2.1ubuntu0.1 libc6=2.43-2ubuntu2.7 libc-bin=2.43-2ubuntu2.7 libc-gconv-modules-extra=2.43-2ubuntu2.7 locales=2.43-2ubuntu2.7 libpcre2-8-0=10.46-1ubuntu0.1 perl-base=5.40.1-7ubuntu0.5 && rm -rf /var/lib/apt/lists/* /app /usr/bin/pebble && mkdir -p /app/libs
 LABEL credspan.dependencies.patch.sha256="32cb0096a32693e17674038caa316605822c4b879e9cf5fad41008ea50b33041"
 LABEL org.opencontainers.image.revision="cf3c836cc78a9e64b2fd87933527327972e014da" credspan.probe.patch.sha256="ed059fd9f91f8b371c2c35839ed5a350185ebea16d346054d286db83e05e73aa" credspan.access.patch.sha256="d749318eda575f40399b9338814496753935a733cc9a965b138cc4ea151eff9f"
 COPY --from=build /runtime/ /app/libs/
