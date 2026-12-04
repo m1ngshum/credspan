@@ -532,7 +532,21 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
     await t.test('malformed boundaries create no arbitrary claims; encrypted PEX cannot reach sentinel', async () => {
       const flow = await create();
       const before = (await application!.runtime.agent.genericRecords.getAll()).length;
+      const verificationSessions = application!.runtime.agent.dependencyManager.resolve(OpenId4VcVerificationSessionRepository);
+      const sessionsBefore = (await verificationSessions.getAll(application!.runtime.agent.context)).length;
       assert.equal((await submit(`${origin}/verifier/${randomUUID()}/authorize?session=${randomUUID()}`, 'garbage')).status, 404);
+      for (const alias of ['authorize', 'AUTHORIZE/']) {
+        for (const [headers, body] of [
+          [{ 'content-type': 'application/json' }, '{'],
+          [{ 'content-type': 'application/json; charset=utf-16' }, '{}'],
+        ] as const) {
+          const unknownJson = await fetch(`${origin}/verifier/${randomUUID()}/${alias}?session=${randomUUID()}`, { method: 'POST', headers, body });
+          assert.equal(unknownJson.status, 404, alias);
+          assertPrivateHeaders(unknownJson);
+          assert.deepEqual(await unknownJson.json(), { error: 'unknown_verifier' });
+        }
+      }
+      assert.equal((await verificationSessions.getAll(application!.runtime.agent.context)).length, sessionsBefore);
       const request = await requestData(flow);
       assert.equal((await fetch(request.response_uri.replace(configEnv.PUBLIC_URL, origin), { method: 'POST', body: new URLSearchParams({ presentation_submission: '{}', vp_token: '{}' }) })).status, 400);
       assert.equal((await submit(request.response_uri, 'x'.repeat(33_000))).status, 413);
@@ -725,16 +739,63 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
         assert.deepEqual(await response.json(), { error: 'unsupported_grant_type' });
       }
       const encodedValidForm = new URLSearchParams(tokenBody).toString();
-      // Unknown/inactive issuer aliases must return 404 unknown_issuer even on bad charsets or multiple Content-Type headers.
+      const issuanceSessions = application!.runtime.agent.dependencyManager.resolve(OpenId4VcIssuanceSessionRepository);
+      const issuanceSessionsBefore = (await issuanceSessions.getAll(application!.runtime.agent.context)).length;
+      const recordsBeforeUnknownIssuer = (await application!.runtime.agent.genericRecords.getAll()).length;
+      // Unknown/inactive issuer aliases must return 404 unknown_issuer even on bad charsets, JSON payloads, or multiple Content-Type headers.
       for (const [label, path, headers, body] of [
         ['inactive bad charset', `/issuer/${alternate.issuerId}/ToKeN/`, { 'content-type': 'application/x-www-form-urlencoded; charset=utf-16' }, encodedValidForm],
         ['unknown invalid percent', `/issuer/${randomUUID()}/token`, { 'content-type': 'application/x-www-form-urlencoded' }, 'grant_type=%ZZ'],
+        ['inactive token json', `/issuer/${alternate.issuerId}/ToKeN/`, { 'content-type': 'application/json' }, '{'],
+        ['unknown token json utf-16', `/issuer/${randomUUID()}/token`, { 'content-type': 'application/json; charset=utf-16' }, '{}'],
       ] as const) {
         const rejected = await fetch(`${origin}${path}`, { method: 'POST', headers, body });
         assert.equal(rejected.status, 404, label);
         assertPrivateHeaders(rejected);
         assert.deepEqual(await rejected.json(), { error: 'unknown_issuer' }, label);
       }
+      const malformedCredentialUtf8 = Buffer.concat([
+        Buffer.from('{"credential_configuration_id":"membership","wallet_extension":{"label":"'),
+        Buffer.from([0xc3, 0x28]),
+        Buffer.from('"}}'),
+      ]);
+      for (const candidateIssuerId of [alternate.issuerId, randomUUID()]) {
+        for (const alias of ['credential', 'CREDENTIAL', 'credential/', 'CrEdEnTiAl/']) {
+          for (const [label, headers, body] of [
+            ['malformed json', { 'content-type': 'application/json' }, '{'],
+            ['utf-16 charset', { 'content-type': 'application/json; charset=utf-16' }, '{}'],
+            ['malformed utf-8 bytes', { 'content-type': 'application/json' }, malformedCredentialUtf8],
+            ['duplicate json keys', { 'content-type': 'application/json' }, '{"credential_configuration_id":"membership","credential_configuration_id":"membership"}'],
+          ] as const) {
+            const rejected = await fetch(`${origin}/issuer/${candidateIssuerId}/${alias}`, { method: 'POST', headers, body });
+            assert.equal(rejected.status, 404, `${candidateIssuerId} ${alias} ${label}`);
+            assertPrivateHeaders(rejected);
+            assert.deepEqual(await rejected.json(), { error: 'unknown_issuer' });
+          }
+          const multiCtCredential = await new Promise<{ status: number; headers: Record<string, string | string[] | undefined>; body: unknown }>((resolve, reject) => {
+            const req = httpRequest(`${origin}/issuer/${candidateIssuerId}/${alias}`, {
+              method: 'POST',
+              headers: [
+                'Host', new URL(origin).host,
+                'Content-Type', 'application/json; charset=utf-8',
+                'Content-Type', 'application/json; charset=utf-16',
+              ],
+            }, async res => {
+              const chunks: Buffer[] = [];
+              for await (const chunk of res) chunks.push(chunk);
+              resolve({ status: res.statusCode!, headers: res.headers, body: JSON.parse(Buffer.concat(chunks).toString()) });
+            });
+            req.on('error', reject);
+            req.end('{}');
+          });
+          assert.equal(multiCtCredential.status, 404, `${candidateIssuerId} ${alias} multi-ct`);
+          assert.equal(multiCtCredential.headers['cache-control'], 'no-store');
+          assert.equal(multiCtCredential.headers['referrer-policy'], 'no-referrer');
+          assert.deepEqual(multiCtCredential.body, { error: 'unknown_issuer' });
+        }
+      }
+      assert.equal((await issuanceSessions.getAll(application!.runtime.agent.context)).length, issuanceSessionsBefore);
+      assert.equal((await application!.runtime.agent.genericRecords.getAll()).length, recordsBeforeUnknownIssuer);
       const inactiveMultiCt = await new Promise<{ status: number; headers: Record<string, string | string[] | undefined>; body: unknown }>((resolve, reject) => {
         const req = httpRequest(`${origin}/issuer/${alternate.issuerId}/token`, {
           method: 'POST',
@@ -1216,6 +1277,20 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
       });
       assert.equal((await fetch(`${origin}/api/roundtrips/${alternateRequest.verificationSession.id}`, { headers: management })).status, 404);
       assert.equal((await fetch(`${origin}/api/presentation-requests/${alternateRequest.verificationSession.id}/result`, { headers: management })).status, 404);
+      const verifierSessions = application!.runtime.agent.dependencyManager.resolve(OpenId4VcVerificationSessionRepository);
+      const verifierSessionsBefore = (await verifierSessions.getAll(application!.runtime.agent.context)).length;
+      for (const alias of ['authorize', 'AUTHORIZE/']) {
+        for (const [headers, body] of [
+          [{ 'content-type': 'application/json' }, '{'],
+          [{ 'content-type': 'application/json; charset=utf-16' }, '{}'],
+        ] as const) {
+          const inactiveAuthorize = await fetch(`${origin}/verifier/${alternateVerifier.verifierId}/${alias}?session=${alternateRequest.verificationSession.id}`, { method: 'POST', headers, body });
+          assert.equal(inactiveAuthorize.status, 404, alias);
+          assertPrivateHeaders(inactiveAuthorize);
+          assert.deepEqual(await inactiveAuthorize.json(), { error: 'unknown_verifier' });
+        }
+      }
+      assert.equal((await verifierSessions.getAll(application!.runtime.agent.context)).length, verifierSessionsBefore);
     });
     await t.test('stable identity references survive unrelated records and fail closed when missing', async () => {
       await startSecond(); await stopSecond();

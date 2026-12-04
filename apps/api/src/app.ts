@@ -1,5 +1,4 @@
 import 'reflect-metadata';
-import { isUtf8 } from 'node:buffer';
 import { timingSafeEqual } from 'node:crypto';
 import express from 'express';
 import { Module } from '@nestjs/common';
@@ -9,8 +8,9 @@ import { fileURLToPath } from 'node:url';
 import { NestFactory } from '@nestjs/core';
 import { ExpressAdapter } from '@nestjs/platform-express';
 import { createRuntime, type Runtime } from './runtime.js';
-import { hasValidUtf8Charset } from './http.js';
 import type { Config } from './config.js';
+
+export { hasDuplicateJsonMembers } from './http.js';
 
 @Module({})
 class SandboxModule {}
@@ -116,50 +116,8 @@ const TOKEN_ENDPOINT_PATH = /^\/issuer\/[^/]+\/token\/?$/i;
 /** Install the bounded JSON and URL-encoded body parsers and error mapper. */
 export function installBodyParsers(server: express.Express) {
   const rawBodyParser = express.raw({ type: () => true, limit: '32kb' });
-  const formBufferParser = express.raw({ type: 'application/x-www-form-urlencoded', limit: '32kb' });
-  const rawFormBoundary: express.RequestHandler = (request, response, next) => {
-    const contentTypes = request.headersDistinct['content-type'];
-    if (contentTypes && contentTypes.length > 1) {
-      // Buffer raw bytes up to 32 KiB so unknown/inactive route guards run before 400 header/form checks.
-      rawBodyParser(request, response, next);
-      return;
-    }
-    formBufferParser(request, response, next);
-  };
-  server.post([AUTHORIZE_ENDPOINT_PATH, TOKEN_ENDPOINT_PATH], rawFormBoundary);
-  server.post(CREDENTIAL_ENDPOINT_PATH, (request, response, next) => {
-    // Node's headers map can discard additional Content-Type field lines.
-    const contentTypes = request.headersDistinct['content-type'];
-    if (contentTypes && contentTypes.length > 1) {
-      response.status(400).json({ error: 'invalid_credential_request' });
-      return;
-    }
-    next();
-  }, express.text({
-    type: 'application/json',
-    limit: '32kb',
-    verify(request, _response, body, encoding) {
-      // Express resolves one encoding, so inspect the original header for invalid parameters or charsets.
-      if (encoding !== 'utf-8' || !hasValidUtf8Charset(request.headers['content-type'] ?? '') || !isUtf8(body)) {
-        throw new Error('Invalid UTF-8 JSON');
-      }
-    },
-  }), (request, response, next) => {
-    const text = request.body;
-    if (typeof text !== 'string') { next(); return; }
-    if (hasDuplicateJsonMembers(text)) {
-      response.status(400).json({ error: 'invalid_credential_request' });
-      return;
-    }
-    try {
-      request.body = JSON.parse(text);
-    } catch {
-      response.status(400).json({ error: 'invalid_credential_request' });
-      return;
-    }
-    response.locals.credentialJsonValid = true;
-    next();
-  });
+  // Buffer raw bytes up to 32 KiB so unknown/inactive route guards run before 400 header/body checks.
+  server.post([CREDENTIAL_ENDPOINT_PATH, AUTHORIZE_ENDPOINT_PATH, TOKEN_ENDPOINT_PATH], rawBodyParser);
   server.use(express.json({
     limit: '32kb',
     // Retain buffered decoding for JSON requests to the other routes.
@@ -186,139 +144,4 @@ export function installBodyParsers(server: express.Express) {
           : 'invalid_body',
     });
   }) as import('express').ErrorRequestHandler);
-}
-
-function skipWhitespace(text: string, index: number) {
-  while (index < text.length) {
-    const code = text.charCodeAt(index);
-    if (code !== 0x20 && code !== 0x09 && code !== 0x0a && code !== 0x0d) break;
-    index++;
-  }
-  return index;
-}
-
-function scanStringEnd(text: string, start: number) {
-  let index = start + 1;
-  while (index < text.length) {
-    const code = text.charCodeAt(index);
-    if (code === 0x22) return index + 1;
-    if (code === 0x5c) {
-      index += 2;
-      continue;
-    }
-    if (code < 0x20) return -1;
-    index++;
-  }
-  return -1;
-}
-
-function decodeJsonString(text: string, start: number, end: number): string | undefined {
-  const backslash = text.indexOf('\\', start + 1);
-  if (backslash === -1 || backslash >= end - 1) return text.slice(start + 1, end - 1);
-  try {
-    const value: unknown = JSON.parse(text.slice(start, end));
-    return typeof value === 'string' ? value : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-function isPrimitiveChar(code: number) {
-  return (code >= 0x30 && code <= 0x39) ||
-    (code >= 0x41 && code <= 0x5a) ||
-    (code >= 0x61 && code <= 0x7a) ||
-    code === 0x2d || code === 0x2b || code === 0x2e;
-}
-
-/** Reject repeated Credential Request parameter names and repeated members within proofs. */
-export function hasDuplicateJsonMembers(text: string): boolean {
-  let index = skipWhitespace(text, 0);
-  if (text.charCodeAt(index) !== 0x7b) return false;
-  let inspectProofs = false;
-
-  const stack: Array<{ kind: 'object'; keys: Set<string> } | { kind: 'array' }> = [];
-  let state: 'value' | 'key' | 'afterValue' = 'value';
-
-  while (index <= text.length) {
-    index = skipWhitespace(text, index);
-    if (state === 'value') {
-      if (index >= text.length) return false;
-      const code = text.charCodeAt(index);
-      if (code === 0x7b) {
-        index = skipWhitespace(text, index + 1);
-        if (text.charCodeAt(index) === 0x7d) {
-          index++;
-          state = 'afterValue';
-        } else {
-          stack.push({ kind: 'object', keys: new Set() });
-          state = 'key';
-        }
-      } else if (code === 0x5b) {
-        index = skipWhitespace(text, index + 1);
-        if (text.charCodeAt(index) === 0x5d) {
-          index++;
-          state = 'afterValue';
-        } else {
-          stack.push({ kind: 'array' });
-          state = 'value';
-        }
-      } else if (code === 0x22) {
-        const end = scanStringEnd(text, index);
-        if (end === -1) return false;
-        index = end;
-        state = 'afterValue';
-      } else {
-        const start = index;
-        while (index < text.length && isPrimitiveChar(text.charCodeAt(index))) index++;
-        if (index === start) return false;
-        state = 'afterValue';
-      }
-      continue;
-    }
-
-    if (state === 'key') {
-      if (index >= text.length || text.charCodeAt(index) !== 0x22) return false;
-      const end = scanStringEnd(text, index);
-      if (end === -1) return false;
-      const top = stack[stack.length - 1];
-      if (!top || top.kind !== 'object') return false;
-      if (stack.length === 1 || inspectProofs) {
-        const key = decodeJsonString(text, index, end);
-        if (key === undefined) return false;
-        if (top.keys.has(key)) return true;
-        top.keys.add(key);
-        // Traverse other values for structure without inspecting their member names.
-        if (stack.length === 1) inspectProofs = key === 'proofs';
-      }
-      index = skipWhitespace(text, end);
-      if (index >= text.length || text.charCodeAt(index) !== 0x3a) return false;
-      index++;
-      state = 'value';
-      continue;
-    }
-
-    if (stack.length === 0 || index >= text.length) return false;
-    const top = stack[stack.length - 1];
-    const code = text.charCodeAt(index);
-    if (top.kind === 'object') {
-      if (code === 0x2c) {
-        index++;
-        state = 'key';
-      } else if (code === 0x7d) {
-        index++;
-        stack.pop();
-      } else {
-        return false;
-      }
-    } else if (code === 0x2c) {
-      index++;
-      state = 'value';
-    } else if (code === 0x5d) {
-      index++;
-      stack.pop();
-    } else {
-      return false;
-    }
-  }
-  return false;
 }

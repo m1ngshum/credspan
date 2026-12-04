@@ -1,4 +1,5 @@
 import 'reflect-metadata';
+import { isUtf8 } from 'node:buffer';
 import { randomUUID } from 'node:crypto';
 import { isIPv6 } from 'node:net';
 import { Agent, ConsoleLogger, LogLevel, DidsModule, KeyDidResolver, GenericRecord, InjectionSymbols, Kms, RecordDuplicateError, RecordNotFoundError, type StorageService, type AgentContext } from '@credo-ts/core';
@@ -12,7 +13,7 @@ import { createVerificationPolicy, credentialRecordId, MEMBERSHIP_HOLDER_ALGORIT
 import { createFence, assertMaintenanceLock } from './control.js';
 import type { Config } from './config.js';
 import { CREDENTIAL_LIFETIME_SECONDS, validateMembership, membershipMetadata, installIssuanceBoundaries, issuanceClaimId } from './issuance.js';
-import { hasValidUtf8Charset, parseStrictUrlencodedForm } from './http.js';
+import { hasDuplicateJsonMembers, hasValidUtf8Charset, parseStrictUrlencodedForm } from './http.js';
 
 export const VCT = 'urn:credspan:sandbox-membership';
 export const IDENTITY_RECORD = 'credspan:identity:v1';
@@ -168,14 +169,43 @@ export const validateTokenRequest: RequestHandler = (request, response, next) =>
 
 /** Validate the OpenID4VCI credential request boundary before auth or issuance state changes. */
 export const validateCredentialRequest: RequestHandler = (request, response, next) => {
-  // OpenID4VCI 1.0 §8.2 requires JSON for unencrypted credential requests.
-  if (!request.is('application/json')) { response.status(400).json({ error: 'invalid_credential_request' }); return; }
-  const body = request.body;
-  if (response.locals.credentialJsonValid !== true || !body || typeof body !== 'object' || Object.hasOwn(body, 'credential_identifier') || Object.hasOwn(body, 'credential_response_encryption') || typeof body.credential_configuration_id !== 'string' || !body.credential_configuration_id) { response.status(400).json({ error: 'invalid_credential_request' }); return; }
+  response.setHeader('Cache-Control', 'no-store');
+  response.setHeader('Referrer-Policy', 'no-referrer');
+  const reject = () => {
+    response.status(400).json({ error: 'invalid_credential_request' });
+  };
+  const contentTypes = request.headersDistinct['content-type'];
+  if (!contentTypes || contentTypes.length !== 1) {
+    reject();
+    return;
+  }
+  // OpenID4VCI 1.0 §8.2 requires UTF-8 JSON for unencrypted credential requests.
+  if (!request.is('application/json') || !hasValidUtf8Charset(request.headers['content-type'] ?? '')) {
+    reject();
+    return;
+  }
+  if (!Buffer.isBuffer(request.body) || !isUtf8(request.body)) {
+    reject();
+    return;
+  }
+  const decoded = request.body.toString('utf8');
+  const text = decoded.startsWith('\uFEFF') ? decoded.slice(1) : decoded;
+  if (hasDuplicateJsonMembers(text)) {
+    reject();
+    return;
+  }
+  let body: any;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    reject();
+    return;
+  }
+  if (!body || typeof body !== 'object' || Object.hasOwn(body, 'credential_identifier') || Object.hasOwn(body, 'credential_response_encryption') || typeof body.credential_configuration_id !== 'string' || !body.credential_configuration_id) { reject(); return; }
   if (body.credential_configuration_id !== 'membership') { response.status(400).json({ error: 'unknown_credential_configuration' }); return; }
   // OpenID4VCI 1.0 §8.3.1.2 gives an omitted mandatory proof its own error.
   if (body.proofs === undefined) { response.status(400).json({ error: 'invalid_proof' }); return; }
-  if (!body.proofs || Object.keys(body.proofs).length !== 1 || !Array.isArray(body.proofs.jwt) || body.proofs.jwt.length !== 1 || typeof body.proofs.jwt[0] !== 'string') { response.status(400).json({ error: 'invalid_credential_request' }); return; }
+  if (!body.proofs || Object.keys(body.proofs).length !== 1 || !Array.isArray(body.proofs.jwt) || body.proofs.jwt.length !== 1 || typeof body.proofs.jwt[0] !== 'string') { reject(); return; }
   // Ignore unrecognized top-level parameters as required by OpenID4VCI 1.0 §8.2.
   request.body = { credential_configuration_id: body.credential_configuration_id, proofs: body.proofs };
   const authorizationCount = request.rawHeaders.filter((name, index) => index % 2 === 0 && name.toLowerCase() === 'authorization').length;
@@ -240,6 +270,22 @@ export const validateAuthorizationRequest: RequestHandler = (request, response, 
   };
   const contentTypes = request.headersDistinct['content-type'];
   if (!contentTypes || contentTypes.length !== 1) {
+    reject();
+    return;
+  }
+  if (request.is('application/json')) {
+    if (!hasValidUtf8Charset(request.headers['content-type'] ?? '') || !Buffer.isBuffer(request.body) || !isUtf8(request.body)) {
+      response.status(400).json({ error: 'invalid_body' });
+      return;
+    }
+    const decoded = request.body.toString('utf8');
+    const text = decoded.startsWith('\uFEFF') ? decoded.slice(1) : decoded;
+    try {
+      JSON.parse(text);
+    } catch {
+      response.status(400).json({ error: 'invalid_body' });
+      return;
+    }
     reject();
     return;
   }
