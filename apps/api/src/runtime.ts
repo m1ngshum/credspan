@@ -282,6 +282,7 @@ export function installActiveIssuerGuard(
   const issuerPath = `${basePath.replace(/\/+$/, '')}/:issuerId`;
   const guard: RequestHandler = (request, response, next) => {
     if (request.params.issuerId !== resolveActiveIssuerId()) {
+      response.setHeader('Cache-Control', 'no-store');
       response.status(404).json({ error: 'unknown_issuer' });
       return;
     }
