@@ -76,7 +76,7 @@ export function installRequestBoundaries(
       if (process.env.CREDSPAN_TELEMETRY === '1') console.log(JSON.stringify({ event: 'http', operation: guarded ? 'credential-api' : 'other', method: ['GET', 'POST', 'HEAD'].includes(request.method) ? request.method : 'OTHER', status: response.statusCode, durationMs: Math.round(performance.now() - started) }));
     });
     if (!guarded) { next(); return; }
-    try { checkFence(); } catch { response.status(503).json({ error: 'deployment_fenced' }); return; }
+    try { checkFence(); } catch { response.setHeader('Cache-Control', 'no-store'); response.status(503).json({ error: 'deployment_fenced' }); return; }
     const end = response.end.bind(response) as (...args: any[]) => typeof response;
     response.end = (...args: any[]) => {
       try { checkFence(); } catch {
