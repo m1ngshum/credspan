@@ -113,6 +113,7 @@ const CREDENTIAL_ENDPOINT_PATH = /^\/issuer\/[^/]+\/credential\/?$/i;
 const AUTHORIZE_ENDPOINT_PATH = /^\/verifier\/[^/]+\/authorize\/?$/i;
 const TOKEN_ENDPOINT_PATH = /^\/issuer\/[^/]+\/token\/?$/i;
 const NONCE_ENDPOINT_PATH = /^\/issuer\/[^/]+\/nonce\/?$/i;
+const MANAGEMENT_API_PATH = /^\/api(?:\/|$)/i;
 
 /** Install the bounded JSON and URL-encoded body parsers and error mapper. */
 export function installBodyParsers(server: express.Express) {
@@ -122,14 +123,19 @@ export function installBodyParsers(server: express.Express) {
     [CREDENTIAL_ENDPOINT_PATH, AUTHORIZE_ENDPOINT_PATH, TOKEN_ENDPOINT_PATH, NONCE_ENDPOINT_PATH],
     rawBodyParser,
   );
-  server.use(express.json({
-    limit: '32kb',
-    // Retain buffered decoding for JSON requests to the other routes.
-    verify() {},
-  }), express.urlencoded({
-    extended: false,
-    limit: '32kb',
-  }));
+  // Scope eager JSON/form parsing to POST /api so GET routes and entity/disabled-endpoint guards never reject unexpected bodies first.
+  server.post(
+    MANAGEMENT_API_PATH,
+    express.json({
+      limit: '32kb',
+      // Retain buffered decoding for JSON requests to the management routes.
+      verify() {},
+    }),
+    express.urlencoded({
+      extended: false,
+      limit: '32kb',
+    }),
+  );
   server.use(((error, request, response, _next) => {
     const status = error?.type === 'entity.too.large' ? 413 : 400;
     const isPost = request.method === 'POST';

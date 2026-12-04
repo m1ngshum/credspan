@@ -8,7 +8,7 @@ import { AskarModule } from '@credo-ts/askar';
 import { NativeAskar } from '@openwallet-foundation/askar-nodejs';
 import { OpenId4VcModule, OpenId4VcIssuerService, OpenId4VpVerifierService, OpenId4VcVerificationSessionState, type OpenId4VcVerificationTypes } from '@credo-ts/openid4vc';
 import { Oauth2ServerErrorResponseError } from '@openid4vc/oauth2';
-import type { Express, RequestHandler } from 'express';
+import type { Express, RequestHandler, Response as ExpressResponse } from 'express';
 import { createVerificationPolicy, credentialRecordId, MEMBERSHIP_HOLDER_ALGORITHM, validateMembershipPresentationHeaders, validateStatusToken, type VerificationPolicy } from './verification.js';
 import { createFence, assertMaintenanceLock } from './control.js';
 import type { Config } from './config.js';
@@ -286,16 +286,34 @@ export function installStatusListRoute(
 const AUTHORIZE_UUID_REGEXP = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const COMPACT_JWE_REGEXP = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
 
+function hasEmptyEntitySegment(path: string) {
+  return path === '/' || path.startsWith('//');
+}
+
 /** Restrict verifier routes to the configured active verifier. */
 export function installActiveVerifierGuard(
   app: Express,
   resolveActiveVerifierId: () => string,
   basePath = '/verifier',
 ) {
-  const verifierPath = `${basePath.replace(/\/+$/, '')}/:verifierId`;
+  const normalizedBase = basePath.replace(/\/+$/, '');
+  const verifierPath = `${normalizedBase}/:verifierId`;
+  const rejectUnknownVerifier = (response: ExpressResponse) => {
+    response.setHeader('Cache-Control', 'no-store');
+    response.setHeader('Referrer-Policy', 'no-referrer');
+    response.status(404).json({ error: 'unknown_verifier' });
+  };
+  // Reject mount-root and empty first-segment requests before Credo's router throws getRequestContext() 500s.
+  app.use(normalizedBase, (request, response, next) => {
+    if (hasEmptyEntitySegment(request.path)) {
+      rejectUnknownVerifier(response);
+      return;
+    }
+    next();
+  });
   app.use(verifierPath, (request, response, next) => {
     if (request.params.verifierId !== resolveActiveVerifierId()) {
-      response.status(404).json({ error: 'unknown_verifier' });
+      rejectUnknownVerifier(response);
       return;
     }
     next();
@@ -360,22 +378,160 @@ export const validateAuthorizationRequest: RequestHandler = (request, response, 
   next();
 };
 
+export const DISABLED_ISSUER_ENDPOINTS = [
+  '/authorize',
+  '/par',
+  '/challenge',
+  '/client-attestation-challenge',
+  '/deferred-credential',
+  '/redirect',
+] as const;
+
+const MAX_PROTOCOL_BODY_BYTES = 32 * 1024;
+
+/** Reject unsupported OpenID4VCI endpoints on the active issuer before body parsing or Credo routing. */
+export function installDisabledIssuerEndpoints(
+  app: Express,
+  endpoints: readonly string[] = DISABLED_ISSUER_ENDPOINTS,
+  basePath = '/issuer',
+) {
+  const normalizedBase = basePath.replace(/\/+$/, '');
+  // Match Credo's configured paths with the same Express case and trailing-slash rules.
+  app.all(endpoints.map(path => `${normalizedBase}/:issuerId${path}`), (_request, response) => {
+    response.status(404).json({ error: 'unsupported_issuer_endpoint' });
+  });
+}
+
+/**
+ * Consume and discard unexpected request bodies up to 32 KiB after active-entity and
+ * disabled-endpoint guards so Credo 0.7.5's internal 1mb/5mb parsers skip already-finished
+ * streams instead of throwing getRequestContext() 500 errors before param handlers run.
+ */
+export const discardUnexpectedProtocolBody: RequestHandler = (request, response, next) => {
+  // Protocol POST handlers and rawBodyParser already drained the stream or verified no body exists.
+  if (request.readableEnded || !request.readable) {
+    next();
+    return;
+  }
+  const hasTransferEncoding = request.headers['transfer-encoding'] !== undefined;
+  const contentLengthHeader = request.headers['content-length'];
+  if (!hasTransferEncoding && contentLengthHeader === undefined) {
+    next();
+    return;
+  }
+  if (contentLengthHeader !== undefined) {
+    const contentLength = Number(contentLengthHeader);
+    if (Number.isFinite(contentLength) && contentLength > MAX_PROTOCOL_BODY_BYTES) {
+      response.setHeader('Cache-Control', 'no-store');
+      response.setHeader('Connection', 'close');
+      response.once('finish', () => request.destroy());
+      response.status(413).json({ error: 'invalid_body' });
+      request.pause();
+      return;
+    }
+  }
+  let received = 0;
+  let settled = false;
+  const cleanup = () => {
+    request.off('data', onData);
+    request.off('end', onEnd);
+    request.off('error', onError);
+    request.off('aborted', onAborted);
+    request.off('close', onClose);
+  };
+  const onData = (chunk: Buffer | string) => {
+    received += typeof chunk === 'string' ? Buffer.byteLength(chunk) : chunk.length;
+    if (received > MAX_PROTOCOL_BODY_BYTES && !settled) {
+      settled = true;
+      cleanup();
+      request.pause();
+      if (!response.headersSent) {
+        response.setHeader('Cache-Control', 'no-store');
+        response.setHeader('Connection', 'close');
+        response.once('finish', () => request.destroy());
+        response.status(413).json({ error: 'invalid_body' });
+      }
+    }
+  };
+  const onEnd = () => {
+    if (settled) return;
+    settled = true;
+    cleanup();
+    next();
+  };
+  const onError = () => {
+    if (settled) return;
+    settled = true;
+    cleanup();
+    if (!response.headersSent) {
+      response.setHeader('Cache-Control', 'no-store');
+      response.status(400).json({ error: 'invalid_body' });
+    }
+  };
+  const onAborted = () => {
+    if (settled) return;
+    settled = true;
+    cleanup();
+  };
+  const onClose = () => {
+    if (settled) return;
+    settled = true;
+    cleanup();
+  };
+  request.on('data', onData);
+  request.on('end', onEnd);
+  request.on('error', onError);
+  request.on('aborted', onAborted);
+  request.on('close', onClose);
+  request.resume();
+};
+
+/** Shield Credo's issuer and verifier routers from unconsumed request bodies after entity and endpoint guards. */
+export function installCredoBodyShield(
+  app: Express,
+  issuerBasePath = '/issuer',
+  verifierBasePath = '/verifier',
+) {
+  const normalizedIssuerBase = issuerBasePath.replace(/\/+$/, '');
+  const normalizedVerifierBase = verifierBasePath.replace(/\/+$/, '');
+  app.use([normalizedIssuerBase, normalizedVerifierBase], discardUnexpectedProtocolBody);
+}
+
 /** Restrict issuer operational and discovery routes to the configured active issuer. */
 export function installActiveIssuerGuard(
   app: Express,
   resolveActiveIssuerId: () => string,
   basePath = '/issuer',
 ) {
-  const issuerPath = `${basePath.replace(/\/+$/, '')}/:issuerId`;
-  const guard: RequestHandler = (request, response, next) => {
-    if (request.params.issuerId !== resolveActiveIssuerId()) {
-      response.setHeader('Cache-Control', 'no-store');
-      response.status(404).json({ error: 'unknown_issuer' });
+  const normalizedBase = basePath.replace(/\/+$/, '');
+  const issuerPath = `${normalizedBase}/:issuerId`;
+  const rejectUnknownIssuer = (response: ExpressResponse) => {
+    response.setHeader('Cache-Control', 'no-store');
+    response.status(404).json({ error: 'unknown_issuer' });
+  };
+  // Reject mount-root and empty first-segment requests before Credo's router throws getRequestContext() 500s.
+  const emptySegmentGuard: RequestHandler = (request, response, next) => {
+    if (hasEmptyEntitySegment(request.path)) {
+      rejectUnknownIssuer(response);
       return;
     }
     next();
   };
-  // Credo 0.7.5 mounts canonical issuer and OAuth authorization server metadata at root /.well-known routes.
+  const guard: RequestHandler = (request, response, next) => {
+    if (request.params.issuerId !== resolveActiveIssuerId()) {
+      rejectUnknownIssuer(response);
+      return;
+    }
+    next();
+  };
+  // Credo 0.7.5 mounts issuerContextRouter at basePath and canonical metadata at root /.well-known routes.
+  for (const rootPath of [
+    normalizedBase,
+    `/.well-known/openid-credential-issuer${normalizedBase}`,
+    `/.well-known/oauth-authorization-server${normalizedBase}`,
+  ]) {
+    app.use(rootPath, emptySegmentGuard);
+  }
   for (const path of [
     issuerPath,
     `/.well-known/openid-credential-issuer${issuerPath}`,
@@ -433,20 +589,24 @@ export async function createRuntime(app: Express, config: Config, maintenance?: 
     } });
   const issuerConfig = agent.modules.openid4vc.config.issuer!;
   const verifierConfig = agent.modules.openid4vc.config.verifier!;
-  const issuerRoute = (path: string) => `${new URL(issuerConfig.baseUrl).pathname}/:issuerId${path}`;
-  const verifierRoute = (path: string) => `${new URL(verifierConfig.baseUrl).pathname}/:verifierId${path}`;
-  // Match Credo's configured paths with the same Express case and trailing-slash rules.
-  app.all([
-    issuerConfig.authorizationEndpoint, issuerConfig.pushedAuthorizationRequestEndpoint,
-    issuerConfig.authorizationChallengeEndpointPath, issuerConfig.clientAttestationChallengeEndpointPath,
-    issuerConfig.deferredCredentialEndpointPath, issuerConfig.redirectEndpoint,
-  ].map(issuerRoute), (_request, response) => {
-    response.status(404).json({ error: 'unsupported_issuer_endpoint' });
-  });
+  const issuerBasePath = new URL(issuerConfig.baseUrl).pathname;
+  const verifierBasePath = new URL(verifierConfig.baseUrl).pathname;
+  const issuerRoute = (path: string) => `${issuerBasePath}/:issuerId${path}`;
+  const verifierRoute = (path: string) => `${verifierBasePath}/:verifierId${path}`;
+  installDisabledIssuerEndpoints(
+    app,
+    [
+      issuerConfig.authorizationEndpoint, issuerConfig.pushedAuthorizationRequestEndpoint,
+      issuerConfig.authorizationChallengeEndpointPath, issuerConfig.clientAttestationChallengeEndpointPath,
+      issuerConfig.deferredCredentialEndpointPath, issuerConfig.redirectEndpoint,
+    ],
+    issuerBasePath,
+  );
   app.post(issuerRoute(issuerConfig.accessTokenEndpointPath), validateTokenRequest);
   app.post(issuerRoute(issuerConfig.credentialEndpointPath), validateCredentialRequest);
   app.post(issuerRoute(issuerConfig.nonceEndpointPath), validateNonceRequest);
   app.post(verifierRoute(verifierConfig.authorizationEndpoint), validateAuthorizationRequest);
+  installCredoBodyShield(app, issuerBasePath, verifierBasePath);
   try {
   if (maintenance?.operation === 'provision') await agent.modules.askar.provisionStore();
   else await agent.modules.askar.openStore();

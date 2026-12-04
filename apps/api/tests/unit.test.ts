@@ -1914,3 +1914,666 @@ test('issuer nonce boundary enforces active issuer before body parsing and OpenI
     assert.equal(downstreamCalls, validCases.length + 1);
   } finally { await listener.close(); }
 });
+
+test('body parser scoping, entity/disabled-endpoint guards, and Credo router body shield prevent pre-guard 400s and Credo 500s', async () => {
+  const { randomUUID } = await import('node:crypto');
+  const { request: httpRequest } = await import('node:http');
+  const express = (await import('express')).default;
+  const { Module } = await import('@nestjs/common');
+  const { NestFactory } = await import('@nestjs/core');
+  const { ExpressAdapter } = await import('@nestjs/platform-express');
+  const { ConsoleLogger, LogLevel } = await import('@credo-ts/core');
+  const {
+    OpenId4VcIssuanceSessionRepository,
+    OpenId4VcIssuerApi,
+    OpenId4VcIssuerModule,
+    OpenId4VcIssuerService,
+    OpenId4VcVerificationSessionRepository,
+    OpenId4VcVerifierApi,
+    OpenId4VcVerifierModule,
+    OpenId4VcVerifierModuleConfig,
+    OpenId4VpVerifierService,
+  } = await import('@credo-ts/openid4vc');
+  const { installRequestBoundaries } = await import('../src/app.js');
+  const { SandboxController } = await import('../src/controller.js');
+  const {
+    DISABLED_ISSUER_ENDPOINTS,
+    PREAUTHORIZED,
+    installActiveIssuerGuard,
+    installActiveVerifierGuard,
+    installCredoBodyShield,
+    installDisabledIssuerEndpoints,
+    installStatusListRoute,
+    validateAuthorizationRequest,
+    validateCredentialRequest,
+    validateNonceRequest,
+    validateTokenRequest,
+  } = await import('../src/runtime.js');
+
+  const apiKey = 'm'.repeat(32);
+  const server = express();
+  server.disable('x-powered-by');
+  const port = await new Promise<number>(resolve => {
+    const probe = server.listen(0, '127.0.0.1', () => {
+      const address = probe.address() as import('node:net').AddressInfo;
+      probe.close(() => resolve(address.port));
+    });
+  });
+
+  const origin = `http://127.0.0.1:${port}`;
+  const activeIssuer = 'active-issuer';
+  const inactiveIssuer = randomUUID();
+  const activeVerifier = 'active-verifier';
+  const inactiveVerifier = randomUUID();
+  const activeCohort = 'active-cohort';
+  const activeOfferId = 'active-offer-1';
+  const activeRequestId = 'active-request-1';
+  const activeSessionId = randomUUID();
+
+  let currentIssuerId = '';
+  let currentVerifierId = '';
+  let currentCohort = '';
+  let ready = true;
+
+  installRequestBoundaries(server, {
+    publicUrl: origin,
+    hosted: false,
+    port,
+    apiKey,
+  });
+  installStatusListRoute(server, () => ({
+    activeCohort: currentCohort,
+    policy: { statusToken: async () => 'synthetic-status-jwt' },
+  }));
+  installActiveVerifierGuard(server, () => currentVerifierId);
+  installActiveIssuerGuard(server, () => currentIssuerId);
+  installDisabledIssuerEndpoints(server);
+  server.post('/issuer/:issuerId/token', validateTokenRequest);
+  server.post('/issuer/:issuerId/credential', validateCredentialRequest);
+  server.post('/issuer/:issuerId/nonce', validateNonceRequest);
+  server.post('/verifier/:verifierId/authorize', validateAuthorizationRequest);
+  installCredoBodyShield(server);
+
+  const issuerModule = new OpenId4VcIssuerModule({
+    app: server,
+    baseUrl: `${origin}/issuer`,
+    credentialRequestToCredentialMapper: async () => { throw Error('Unused in unit test'); },
+  });
+  const verifierModule = new OpenId4VcVerifierModule({
+    app: server,
+    baseUrl: `${origin}/verifier`,
+  });
+
+  let capturedTokenBody: unknown;
+  let capturedCredentialBody: unknown;
+  let capturedAuthorizeBody: unknown;
+  let capturedNonceCalls = 0;
+
+  const issuerMetadataFor = (issuerId: string) => {
+    const issuerUrl = `${origin}/issuer/${issuerId}`;
+    return {
+      credentialIssuer: {
+        credential_issuer: issuerUrl,
+        credential_endpoint: `${issuerUrl}/credential`,
+        nonce_endpoint: `${issuerUrl}/nonce`,
+      },
+      authorizationServers: [
+        {
+          issuer: issuerUrl,
+          token_endpoint: `${issuerUrl}/token`,
+          jwks_uri: `${issuerUrl}/jwks`,
+        },
+      ],
+    };
+  };
+
+  const mockAgentContext = {
+    config: { logger: new ConsoleLogger(LogLevel.Off) },
+    endSession: async () => {},
+    dependencyManager: {
+      registeredModules: {},
+      resolve(token: unknown) {
+        if (token === OpenId4VcIssuerApi) {
+          return {
+            async getIssuerByIssuerId(issuerId: string) {
+              return {
+                issuerId,
+                resolvedAccessTokenPublicJwk: {
+                  toJson: () => ({ kty: 'OKP', crv: 'Ed25519', x: 'synthetic-x' }),
+                },
+              };
+            },
+          };
+        }
+        if (token === OpenId4VcIssuerService) {
+          return {
+            async getIssuerMetadata(_ctx: unknown, issuer: { issuerId: string }) {
+              return issuerMetadataFor(issuer.issuerId);
+            },
+            getIssuer() {
+              return {
+                getCredentialIssuerMetadataDraft11: (ci: unknown) => ci,
+                createNonceResponse: ({ cNonce }: { cNonce: string }) => ({ c_nonce: cNonce, c_nonce_expires_in: 60 }),
+                parseCredentialRequest: ({ credentialRequest }: { credentialRequest: unknown }) => {
+                  capturedCredentialBody = credentialRequest;
+                  return { credentialRequest };
+                },
+              };
+            },
+            getOauth2AuthorizationServer() {
+              return {
+                parseAccessTokenRequest: ({ accessTokenRequest }: { accessTokenRequest: unknown }) => {
+                  capturedTokenBody = accessTokenRequest;
+                  return { grant: { grantType: PREAUTHORIZED, preAuthorizedCode: 'synthetic-code' } };
+                },
+                createAccessTokenResponse: async () => ({ access_token: 'synthetic-at', token_type: 'Bearer' }),
+              };
+            },
+            getResourceServer() {
+              return {
+                verifyResourceRequest: async () => ({
+                  tokenPayload: { sub: 'synthetic-sub', 'pre-authorized_code': 'synthetic-code' },
+                  accessToken: 'synthetic-at',
+                  scheme: 'Bearer',
+                }),
+              };
+            },
+            async createNonce() {
+              capturedNonceCalls++;
+              return { cNonce: `synthetic-nonce-${capturedNonceCalls}` };
+            },
+            async updateState() {},
+          };
+        }
+        if (token === OpenId4VcIssuanceSessionRepository) {
+          return {
+            async findSingleByQuery(_ctx: unknown, query: Record<string, unknown>) {
+              if (query.preAuthorizedCode) return null;
+              return {
+                state: 'OfferUriRetrieved',
+                createdAt: new Date(),
+                expiresAt: new Date(Date.now() + 60_000),
+                credentialOfferPayload: {
+                  credential_issuer: `${origin}/issuer/${activeIssuer}`,
+                  credential_configuration_ids: ['membership'],
+                },
+              };
+            },
+          };
+        }
+        if (token === OpenId4VcVerifierApi) {
+          return {
+            async getVerifierByVerifierId(verifierId: string) {
+              return { verifierId };
+            },
+          };
+        }
+        if (token === OpenId4VcVerifierModuleConfig) {
+          return verifierModule.config;
+        }
+        if (token === OpenId4VpVerifierService) {
+          return {
+            async findVerificationSessionsByQuery() {
+              return [{
+                authorizationRequestJwt: 'eyJhbGciOiJFZERTQSJ9.eyJub25jZSI6InN5bnRoZXRpYyJ9.c2ln',
+                state: 'RequestUriRetrieved',
+                expiresAt: new Date(Date.now() + 60_000),
+              }];
+            },
+            async updateState() {},
+            async verifyAuthorizationResponse(_ctx: unknown, options: { authorizationResponse: unknown }) {
+              capturedAuthorizeBody = options.authorizationResponse;
+              return { verificationSession: { authorizationResponseRedirectUri: undefined } };
+            },
+          };
+        }
+        if (token === OpenId4VcVerificationSessionRepository) {
+          return {
+            async findSingleByQuery() {
+              return { verifierId: activeVerifier, authorizationRequestId: activeSessionId };
+            },
+          };
+        }
+        throw Error(`Unexpected dependency token: ${String(token)}`);
+      },
+    },
+  };
+
+  await issuerModule.initialize(mockAgentContext as never);
+  await verifierModule.initialize(mockAgentContext as never);
+
+  server.get('/health/ready', (_request, response) => {
+    if (ready) response.json({ ready: true });
+    else response.status(503).json({ ready: false });
+  });
+
+  @Module({})
+  class TestApiModule {}
+  const app = await NestFactory.create(
+    {
+      module: TestApiModule,
+      controllers: [SandboxController],
+      providers: [{
+        provide: 'RUNTIME',
+        useValue: {
+          async createPresentation() { return { id: activeSessionId, request: 'openid4vp://synthetic', expiresAt: new Date(Date.now() + 60_000).toISOString() }; },
+          async presentationResult(id: string) { return { id, accepted: false, checkedAt: new Date().toISOString() }; },
+          async issuanceStatus(id: string) {
+            return { id, state: 'OfferCreated', credentialId: `urn:uuid:${id}`, expiresAt: new Date(Date.now() + 60_000).toISOString(), tokenConsumed: false, credentialAttempted: false };
+          },
+        },
+      }],
+    },
+    new ExpressAdapter(server),
+    { bodyParser: false, logger: false },
+  );
+  await app.init();
+  const httpServer = await app.listen(port, '127.0.0.1');
+
+  const sendRaw = (
+    method: string,
+    path: string,
+    headers: Record<string, string>,
+    body?: string | Buffer,
+  ) => new Promise<{ status: number; headers: Record<string, string | string[] | undefined>; text: string }>((resolve, reject) => {
+    const rawHeaders: string[] = ['Host', new URL(origin).host];
+    for (const [key, value] of Object.entries(headers)) rawHeaders.push(key, value);
+    if (body !== undefined && !Object.keys(headers).some(k => k.toLowerCase() === 'content-length' || k.toLowerCase() === 'transfer-encoding')) {
+      rawHeaders.push('Content-Length', String(Buffer.byteLength(body)));
+    }
+    const req = httpRequest(`${origin}${path}`, { method, headers: rawHeaders }, async res => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of res) chunks.push(chunk);
+      resolve({ status: res.statusCode!, headers: res.headers, text: Buffer.concat(chunks).toString('utf8') });
+    });
+    req.on('error', reject);
+    req.end(body);
+  });
+
+  const malformedPayloads: Array<[string, Record<string, string>, string]> = [
+    ['malformed json', { 'content-type': 'application/json' }, '{'],
+    ['json utf-16', { 'content-type': 'application/json; charset=utf-16' }, '{}'],
+    ['json utf-16 empty content-length', { 'content-type': 'application/json; charset=utf-16', 'content-length': '0' }, ''],
+    ['malformed form', { 'content-type': 'application/x-www-form-urlencoded' }, 'a=%ZZ'],
+    ['form utf-16', { 'content-type': 'application/x-www-form-urlencoded; charset=utf-16' }, 'a=b'],
+  ];
+
+  const disabledEndpointPaths = (issuerId: string) =>
+    DISABLED_ISSUER_ENDPOINTS.flatMap(endpoint => [
+      `/issuer/${issuerId}${endpoint}`,
+      `/issuer/${issuerId}${endpoint.toUpperCase()}/`,
+    ]);
+
+  const oversizedBody = 'x'.repeat(33 * 1024);
+  const issuerRootAndEmptyPaths = [
+    '/issuer',
+    '/issuer/',
+    '/ISSUER',
+    '/ISSUER/',
+    '/issuer//jwks',
+    '/issuer//token',
+    '/issuer//credential',
+    '/issuer//nonce',
+    '/issuer///jwks',
+  ];
+  const issuerWellKnownRootPaths = [
+    '/.well-known/openid-credential-issuer/issuer',
+    '/.well-known/openid-credential-issuer/issuer/',
+    '/.well-known/oauth-authorization-server/issuer',
+    '/.well-known/oauth-authorization-server/issuer/',
+  ];
+  const verifierRootAndEmptyPaths = [
+    '/verifier',
+    '/verifier/',
+    '/VERIFIER',
+    '/VERIFIER/',
+    '/verifier//authorize',
+    `/verifier//authorization-requests/${activeRequestId}`,
+  ];
+  const assertRootAndEmptySegmentGuards = async (phase: string) => {
+    const bodyCases: Array<[string, Record<string, string>, string | undefined]> = [
+      ['empty', {}, undefined],
+      ...malformedPayloads,
+      ['oversized json', { 'content-type': 'application/json' }, oversizedBody],
+    ];
+    for (const [label, headers, body] of bodyCases) {
+      for (const path of issuerRootAndEmptyPaths) {
+        for (const method of ['GET', 'POST']) {
+          const res = await sendRaw(method, path, headers, body);
+          assert.equal(res.status, 404, `${phase} ${method} ${path} (${label}): ${res.text}`);
+          assert.equal(res.headers['cache-control'], 'no-store', `${phase} ${method} ${path}`);
+          assert.deepEqual(JSON.parse(res.text), { error: 'unknown_issuer' });
+        }
+      }
+      for (const path of issuerWellKnownRootPaths) {
+        const res = await sendRaw('GET', path, headers, body);
+        assert.equal(res.status, 404, `${phase} GET ${path} (${label}): ${res.text}`);
+        assert.equal(res.headers['cache-control'], 'no-store', `${phase} GET ${path}`);
+        assert.deepEqual(JSON.parse(res.text), { error: 'unknown_issuer' });
+      }
+      for (const path of verifierRootAndEmptyPaths) {
+        for (const method of ['GET', 'POST']) {
+          const res = await sendRaw(method, path, headers, body);
+          assert.equal(res.status, 404, `${phase} ${method} ${path} (${label}): ${res.text}`);
+          assert.equal(res.headers['cache-control'], 'no-store', `${phase} ${method} ${path}`);
+          assert.equal(res.headers['referrer-policy'], 'no-referrer', `${phase} ${method} ${path}`);
+          assert.deepEqual(JSON.parse(res.text), { error: 'unknown_verifier' });
+        }
+      }
+    }
+  };
+
+  try {
+    // 1. Pre-init: unknown_issuer on mount-root/empty-segment paths, disabled endpoints, arbitrary subpaths, discovery, offers, jwks; unknown_verifier on verifier paths; unknown_cohort on status-lists.
+    await assertRootAndEmptySegmentGuards('pre-init');
+    for (const [label, headers, body] of malformedPayloads) {
+      for (const path of [
+        ...disabledEndpointPaths(activeIssuer),
+        `/issuer/${activeIssuer}/arbitrary`,
+        `/issuer/${activeIssuer}/arbitrary/nested/`,
+      ]) {
+        for (const method of ['POST', 'GET']) {
+          const res = await sendRaw(method, path, headers, body);
+          assert.equal(res.status, 404, `pre-init ${method} ${path} (${label}): ${res.text}`);
+          assert.equal(res.headers['cache-control'], 'no-store', `${method} ${path}`);
+          assert.deepEqual(JSON.parse(res.text), { error: 'unknown_issuer' });
+        }
+      }
+
+      for (const path of [
+        `/.well-known/openid-credential-issuer/issuer/${activeIssuer}`,
+        `/.well-known/oauth-authorization-server/issuer/${activeIssuer}`,
+        `/issuer/${activeIssuer}/.well-known/openid-credential-issuer`,
+        `/issuer/${activeIssuer}/.well-known/oauth-authorization-server`,
+        `/issuer/${activeIssuer}/offers/${activeOfferId}`,
+        `/issuer/${activeIssuer}/jwks`,
+      ]) {
+        const res = await sendRaw('GET', path, headers, body);
+        assert.equal(res.status, 404, `pre-init GET ${path} (${label}): ${res.text}`);
+        assert.equal(res.headers['cache-control'], 'no-store', path);
+        assert.deepEqual(JSON.parse(res.text), { error: 'unknown_issuer' });
+      }
+
+      for (const path of [
+        `/verifier/${activeVerifier}/authorization-requests/${activeRequestId}`,
+        `/verifier/${activeVerifier}/arbitrary`,
+        `/verifier/${activeVerifier}/arbitrary/nested/`,
+      ]) {
+        for (const method of ['GET', 'POST']) {
+          const res = await sendRaw(method, path, headers, body);
+          assert.equal(res.status, 404, `pre-init ${method} ${path} (${label}): ${res.text}`);
+          assert.equal(res.headers['cache-control'], 'no-store', `${method} ${path}`);
+          assert.equal(res.headers['referrer-policy'], 'no-referrer', `${method} ${path}`);
+          assert.deepEqual(JSON.parse(res.text), { error: 'unknown_verifier' });
+        }
+      }
+
+      const statusRes = await sendRaw('GET', `/status-lists/${activeCohort}`, headers, body);
+      assert.equal(statusRes.status, 404, `pre-init status-list (${label})`);
+      assert.equal(statusRes.headers['cache-control'], 'no-store');
+      assert.deepEqual(JSON.parse(statusRes.text), { error: 'unknown_cohort' });
+    }
+
+    // 2. Activate issuer, verifier, and cohort.
+    currentIssuerId = activeIssuer;
+    currentVerifierId = activeVerifier;
+    currentCohort = activeCohort;
+
+    // Mount-root and empty-segment paths remain 404 unknown_issuer / unknown_verifier after activation.
+    await assertRootAndEmptySegmentGuards('post-init');
+
+    // Unknown/inactive issuer and verifier remain 404 unknown_issuer / unknown_verifier even with malformed bodies.
+    for (const [label, headers, body] of malformedPayloads) {
+      for (const path of [
+        ...disabledEndpointPaths(inactiveIssuer),
+        `/issuer/${inactiveIssuer}/arbitrary/subpath`,
+      ]) {
+        const res = await sendRaw('POST', path, headers, body);
+        assert.equal(res.status, 404, `inactive ${path} (${label})`);
+        assert.equal(res.headers['cache-control'], 'no-store');
+        assert.deepEqual(JSON.parse(res.text), { error: 'unknown_issuer' });
+      }
+      for (const path of [
+        `/verifier/${inactiveVerifier}/authorization-requests/${activeRequestId}`,
+        `/verifier/${inactiveVerifier}/arbitrary/subpath`,
+      ]) {
+        const res = await sendRaw('GET', path, headers, body);
+        assert.equal(res.status, 404, `inactive ${path} (${label})`);
+        assert.equal(res.headers['cache-control'], 'no-store');
+        assert.equal(res.headers['referrer-policy'], 'no-referrer');
+        assert.deepEqual(JSON.parse(res.text), { error: 'unknown_verifier' });
+      }
+
+      // Active issuer returns 404 unsupported_issuer_endpoint on all 6 disabled endpoints (with case/trailing-slash aliases).
+      for (const path of disabledEndpointPaths(activeIssuer)) {
+        for (const method of ['POST', 'GET']) {
+          const res = await sendRaw(method, path, headers, body);
+          assert.equal(res.status, 404, `active disabled ${method} ${path} (${label}): ${res.text}`);
+          assert.deepEqual(JSON.parse(res.text), { error: 'unsupported_issuer_endpoint' });
+        }
+      }
+
+      // Active GET discovery/offers/jwks/authorization-requests/status-lists/health/authenticated GET /api/* succeed (200) without 400 or Credo 500s.
+      for (const path of [
+        `/.well-known/openid-credential-issuer/issuer/${activeIssuer}`,
+        `/.well-known/oauth-authorization-server/issuer/${activeIssuer}`,
+        `/issuer/${activeIssuer}/.well-known/openid-credential-issuer`,
+        `/issuer/${activeIssuer}/.well-known/oauth-authorization-server`,
+        `/issuer/${activeIssuer}/jwks`,
+      ]) {
+        const res = await sendRaw('GET', path, headers, body);
+        assert.equal(res.status, 200, `active GET ${path} (${label}): ${res.text}`);
+        assert.equal(res.headers['cache-control'], undefined, `discovery/jwks 200 omits Cache-Control on ${path}`);
+      }
+
+      const offerRes = await sendRaw('GET', `/issuer/${activeIssuer}/offers/${activeOfferId}`, headers, body);
+      assert.equal(offerRes.status, 200, `active GET offer (${label}): ${offerRes.text}`);
+
+      const authReqRes = await sendRaw('GET', `/verifier/${activeVerifier}/authorization-requests/${activeRequestId}`, headers, body);
+      assert.equal(authReqRes.status, 200, `active GET auth-req (${label}): ${authReqRes.text}`);
+
+      const statusRes = await sendRaw('GET', `/status-lists/${activeCohort}`, headers, body);
+      assert.equal(statusRes.status, 200, `active GET status-list (${label}): ${statusRes.text}`);
+      assert.equal(statusRes.headers['cache-control'], 'no-store');
+
+      const healthRes = await sendRaw('GET', '/health/ready', headers, body);
+      assert.equal(healthRes.status, 200, `GET health/ready (${label}): ${healthRes.text}`);
+      assert.deepEqual(JSON.parse(healthRes.text), { ready: true });
+
+      const unauthApiGet = await sendRaw('GET', `/api/issuance-sessions/${activeSessionId}`, headers, body);
+      assert.equal(unauthApiGet.status, 401, `unauth GET /api (${label})`);
+
+      const authHeaders = { ...headers, authorization: `Bearer ${apiKey}` };
+      const apiIssuanceGet = await sendRaw('GET', `/api/issuance-sessions/${activeSessionId}`, authHeaders, body);
+      assert.equal(apiIssuanceGet.status, 200, `auth GET issuance (${label}): ${apiIssuanceGet.text}`);
+
+      const apiResultGet = await sendRaw('GET', `/api/presentation-requests/${activeSessionId}/result`, authHeaders, body);
+      assert.equal(apiResultGet.status, 200, `auth GET presentation result (${label}): ${apiResultGet.text}`);
+
+      // Arbitrary subpaths on active issuer/verifier return 404 (not 400 invalid_body or Credo 500).
+      for (const path of [
+        `/issuer/${activeIssuer}/arbitrary`,
+        `/verifier/${activeVerifier}/arbitrary`,
+      ]) {
+        for (const method of ['GET', 'POST']) {
+          const res = await sendRaw(method, path, headers, body);
+          assert.equal(res.status, 404, `active arbitrary ${method} ${path} (${label}): ${res.text}`);
+        }
+      }
+    }
+
+    // 3. Shield enforces 32 KiB limit cleanly (413 invalid_body, never Credo 500 or 1mb/5mb parser).
+    for (const [method, path] of [
+      ['GET', `/issuer/${activeIssuer}/jwks`],
+      ['GET', `/verifier/${activeVerifier}/authorization-requests/${activeRequestId}`],
+      ['POST', `/issuer/${activeIssuer}/arbitrary`],
+      ['GET', `/issuer/${activeIssuer}`],
+      ['POST', `/issuer/${activeIssuer}/`],
+      ['GET', `/issuer/${activeIssuer}//jwks`],
+      ['POST', `/verifier/${activeVerifier}`],
+    ]) {
+      const oversized = await sendRaw(method, path, { 'content-type': 'application/json' }, oversizedBody);
+      assert.equal(oversized.status, 413, `${method} ${path}`);
+      assert.deepEqual(JSON.parse(oversized.text), { error: 'invalid_body' });
+    }
+    for (const [method, path] of [
+      ['GET', `/issuer/${activeIssuer}`],
+      ['POST', `/issuer/${activeIssuer}/`],
+      ['GET', `/issuer/${activeIssuer}//jwks`],
+      ['GET', `/verifier/${activeVerifier}`],
+      ['POST', `/verifier/${activeVerifier}/`],
+    ]) {
+      const smallUnexpected = await sendRaw(method, path, { 'content-type': 'application/json' }, '{');
+      assert.equal(smallUnexpected.status, 404, `${method} ${path}: ${smallUnexpected.text}`);
+    }
+
+    // 4. POST /api management 401-before-parse and authenticated 400/413 invalid_body contracts still hold.
+    const unauthApiPost = await sendRaw('POST', '/api/presentation-requests', { 'content-type': 'application/json' }, '{');
+    assert.equal(unauthApiPost.status, 401);
+    assert.deepEqual(JSON.parse(unauthApiPost.text), { error: 'unauthorized' });
+
+    const authBadJson = await sendRaw('POST', '/api/presentation-requests', { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json' }, '{');
+    assert.equal(authBadJson.status, 400);
+    assert.deepEqual(JSON.parse(authBadJson.text), { error: 'invalid_body' });
+
+    const authOversized = await sendRaw('POST', '/api/presentation-requests', { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json' }, JSON.stringify({ padding: oversizedBody }));
+    assert.equal(authOversized.status, 413);
+    assert.deepEqual(JSON.parse(authOversized.text), { error: 'invalid_body' });
+
+    const authValid = await sendRaw('POST', '/api/presentation-requests', { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json' }, '{}');
+    assert.equal(authValid.status, 201);
+
+    // 5. Supported protocol POST endpoints still pass through rawBodyParser -> validator -> shield -> Credo router intact.
+    const nonceRes = await sendRaw('POST', `/issuer/${activeIssuer}/nonce`, {});
+    assert.equal(nonceRes.status, 200, nonceRes.text);
+    assert.deepEqual(JSON.parse(nonceRes.text), { c_nonce: 'synthetic-nonce-1', c_nonce_expires_in: 60 });
+
+    const nonceZeroRes = await sendRaw('POST', `/issuer/${activeIssuer}/nonce`, { 'content-length': '0', 'content-type': 'application/json' }, '');
+    assert.equal(nonceZeroRes.status, 200, nonceZeroRes.text);
+
+    const tokenRes = await sendRaw(
+      'POST',
+      `/issuer/${activeIssuer}/token`,
+      { 'content-type': 'application/x-www-form-urlencoded' },
+      new URLSearchParams({ grant_type: PREAUTHORIZED, 'pre-authorized_code': 'synthetic-code' }).toString(),
+    );
+    assert.equal(tokenRes.status, 400, tokenRes.text);
+    assert.equal(JSON.parse(tokenRes.text).error, 'invalid_grant');
+    assert.deepEqual(capturedTokenBody, { grant_type: PREAUTHORIZED, 'pre-authorized_code': 'synthetic-code' });
+
+    const credBody = { credential_configuration_id: 'membership', proofs: { jwt: ['synthetic-proof'] } };
+    const credRes = await sendRaw(
+      'POST',
+      `/issuer/${activeIssuer}/credential`,
+      { 'content-type': 'application/json', authorization: 'Bearer synthetic-token' },
+      JSON.stringify(credBody),
+    );
+    assert.equal(credRes.status, 400, credRes.text);
+    assert.equal(JSON.parse(credRes.text).error, 'unsupported_credential_format');
+    assert.deepEqual(capturedCredentialBody, credBody);
+
+    const authorizeRes = await sendRaw(
+      'POST',
+      `/verifier/${activeVerifier}/authorize?session=${activeSessionId}`,
+      { 'content-type': 'application/x-www-form-urlencoded' },
+      'response=hdr..iv.ct.tag',
+    );
+    assert.equal(authorizeRes.status, 200, authorizeRes.text);
+    assert.deepEqual(capturedAuthorizeBody, { response: 'hdr..iv.ct.tag' });
+
+    for (const [path, ct] of [
+      [`/issuer/${activeIssuer}/token`, 'application/x-www-form-urlencoded'],
+      [`/issuer/${activeIssuer}/credential`, 'application/json'],
+      [`/issuer/${activeIssuer}/nonce`, 'application/json'],
+      [`/verifier/${activeVerifier}/authorize?session=${activeSessionId}`, 'application/x-www-form-urlencoded'],
+    ]) {
+      const tooLarge = await sendRaw('POST', path, { 'content-type': ct }, oversizedBody);
+      assert.equal(tooLarge.status, 413, path);
+      assert.deepEqual(JSON.parse(tooLarge.text), { error: 'invalid_body' });
+    }
+  } finally {
+    await app.close();
+    if (httpServer.listening) await new Promise<void>(done => httpServer.close(() => done()));
+  }
+});
+
+test('installCredoBodyShield bounds issuer and verifier base mounts at 32 KiB even without entity guards', async () => {
+  const { request: httpRequest } = await import('node:http');
+  const express = (await import('express')).default;
+  const { ConsoleLogger, LogLevel } = await import('@credo-ts/core');
+  const { OpenId4VcIssuerModule, OpenId4VcVerifierModule } = await import('@credo-ts/openid4vc');
+  const { installRequestBoundaries } = await import('../src/app.js');
+  const { installCredoBodyShield } = await import('../src/runtime.js');
+
+  const server = express();
+  server.disable('x-powered-by');
+  const port = await new Promise<number>(resolve => {
+    const probe = server.listen(0, '127.0.0.1', () => {
+      const address = probe.address() as import('node:net').AddressInfo;
+      probe.close(() => resolve(address.port));
+    });
+  });
+
+  const origin = `http://127.0.0.1:${port}`;
+  installRequestBoundaries(server, {
+    publicUrl: origin,
+    hosted: false,
+    port,
+    apiKey: 'm'.repeat(32),
+  });
+  installCredoBodyShield(server);
+
+  const mockContext = { config: { logger: new ConsoleLogger(LogLevel.Off) } };
+  await new OpenId4VcIssuerModule({
+    app: server,
+    baseUrl: `${origin}/issuer`,
+    credentialRequestToCredentialMapper: async () => { throw Error('Unused'); },
+  }).initialize(mockContext as never);
+  await new OpenId4VcVerifierModule({
+    app: server,
+    baseUrl: `${origin}/verifier`,
+  }).initialize(mockContext as never);
+
+  const httpServer = await new Promise<import('node:http').Server>(resolve => {
+    const started = server.listen(port, '127.0.0.1', () => resolve(started));
+  });
+
+  try {
+    const oversizedBody = 'x'.repeat(33 * 1024);
+    for (const [method, path, expectReferrer] of [
+      ['GET', '/issuer', false],
+      ['POST', '/issuer', false],
+      ['GET', '/issuer/', false],
+      ['POST', '/issuer/', false],
+      ['GET', '/issuer//jwks', false],
+      ['POST', '/issuer//token', false],
+      ['GET', '/verifier', true],
+      ['POST', '/verifier', true],
+      ['GET', '/verifier/', true],
+      ['POST', '/verifier/', true],
+    ] as const) {
+      const res = await new Promise<{ status: number; headers: Record<string, string | string[] | undefined>; text: string }>((resolve, reject) => {
+        const req = httpRequest(`${origin}${path}`, {
+          method,
+          headers: [
+            'Host', new URL(origin).host,
+            'Content-Type', 'application/json',
+            'Content-Length', String(Buffer.byteLength(oversizedBody)),
+          ],
+        }, async response => {
+          const chunks: Buffer[] = [];
+          for await (const chunk of response) chunks.push(chunk);
+          resolve({ status: response.statusCode!, headers: response.headers, text: Buffer.concat(chunks).toString('utf8') });
+        });
+        req.on('error', reject);
+        req.end(oversizedBody);
+      });
+      assert.equal(res.status, 413, `${method} ${path}: ${res.text}`);
+      assert.equal(res.headers['cache-control'], 'no-store', `${method} ${path}`);
+      if (expectReferrer) assert.equal(res.headers['referrer-policy'], 'no-referrer', `${method} ${path}`);
+      assert.deepEqual(JSON.parse(res.text), { error: 'invalid_body' });
+    }
+  } finally {
+    await new Promise<void>(done => httpServer.close(() => done()));
+  }
+});
