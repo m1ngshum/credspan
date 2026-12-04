@@ -686,11 +686,14 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
           `/.well-known/oauth-authorization-server/issuer/${candidateIssuerId}`,
           `/.WELL-KNOWN/oauth-authorization-server/ISSUER/${candidateIssuerId}/`,
           `/issuer/${candidateIssuerId}/.well-known/openid-credential-issuer`,
+          `/issuer/${candidateIssuerId}/.WELL-KNOWN/openid-credential-issuer/`,
           `/issuer/${candidateIssuerId}/.well-known/oauth-authorization-server`,
+          `/issuer/${candidateIssuerId}/.WELL-KNOWN/oauth-authorization-server/`,
         ]) {
           const response = await fetch(`${origin}${discoveryPath}`);
           assert.equal(response.status, 404, discoveryPath);
           assert.deepEqual(await response.json(), { error: 'unknown_issuer' }, discoveryPath);
+          assert.equal(response.headers.get('cache-control'), 'no-store', discoveryPath);
         }
       }
       for (const activeDiscoveryPath of [
@@ -705,6 +708,7 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
       ]) {
         const response = await fetch(`${origin}${activeDiscoveryPath}`);
         assert.equal(response.status, 200, activeDiscoveryPath);
+        assert.equal(response.headers.get('cache-control'), null, activeDiscoveryPath);
         await response.json();
       }
       const foreignGrant = alternateOffer.issuanceSession.credentialOfferPayload.grants?.['urn:ietf:params:oauth:grant-type:pre-authorized_code']; assert.ok(foreignGrant);
