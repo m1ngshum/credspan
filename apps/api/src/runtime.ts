@@ -109,6 +109,12 @@ export function installPreauthorizedMetadata(service: OpenId4VcIssuerService) {
   };
 }
 
+function hasUnsupportedContentEncoding(request: ExpressRequest): boolean {
+  const encodings = request.headersDistinct['content-encoding'];
+  if (!encodings) return false;
+  return encodings.length !== 1 || encodings[0].trim().toLowerCase() !== 'identity';
+}
+
 function rejectUnexpectedQueryParameters(request: ExpressRequest, response: ExpressResponse): boolean {
   if (!request.url.includes('?') && Object.keys(request.query).length === 0) return false;
   response.status(400).json({ error: 'invalid_request' });
@@ -123,6 +129,10 @@ export const validateTokenRequest: RequestHandler = (request, response, next) =>
   const reject = (error: 'invalid_request' | 'unsupported_grant_type' = 'invalid_request') => {
     response.status(400).json({ error });
   };
+  if (hasUnsupportedContentEncoding(request)) {
+    reject();
+    return;
+  }
   const contentTypes = request.headersDistinct['content-type'];
   if (!contentTypes || contentTypes.length !== 1) {
     reject();
@@ -182,6 +192,10 @@ export const validateNonceRequest: RequestHandler = (request, response, next) =>
   const reject = () => {
     response.status(400).json({ error: 'invalid_request' });
   };
+  if (hasUnsupportedContentEncoding(request)) {
+    reject();
+    return;
+  }
   const contentTypes = request.headersDistinct['content-type'];
   if (contentTypes && (contentTypes.length !== 1 || !isValidUtf8ContentType(contentTypes[0]))) {
     reject();
@@ -207,6 +221,10 @@ export const validateCredentialRequest: RequestHandler = (request, response, nex
   const reject = () => {
     response.status(400).json({ error: 'invalid_credential_request' });
   };
+  if (hasUnsupportedContentEncoding(request)) {
+    reject();
+    return;
+  }
   const contentTypes = request.headersDistinct['content-type'];
   if (!contentTypes || contentTypes.length !== 1) {
     reject();
@@ -332,6 +350,10 @@ export const validateAuthorizationRequest: RequestHandler = (request, response, 
   const reject = () => {
     response.status(400).json({ error: 'invalid_request' });
   };
+  if (hasUnsupportedContentEncoding(request)) {
+    reject();
+    return;
+  }
   const contentTypes = request.headersDistinct['content-type'];
   if (!contentTypes || contentTypes.length !== 1) {
     reject();

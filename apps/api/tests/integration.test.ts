@@ -756,6 +756,7 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
         for (const [headers, body] of [
           [{ 'content-type': 'application/json' }, '{'],
           [{ 'content-type': 'application/json; charset=utf-16' }, '{}'],
+          [{ 'content-type': 'application/x-www-form-urlencoded', 'content-encoding': 'gzip' }, 'response=placeholder'],
         ] as const) {
           const unknownJson = await fetch(`${origin}/verifier/${randomUUID()}/${alias}?session=${randomUUID()}`, { method: 'POST', headers, body });
           assert.equal(unknownJson.status, 404, alias);
@@ -1059,6 +1060,8 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
         ['unknown invalid percent', `/issuer/${randomUUID()}/token`, { 'content-type': 'application/x-www-form-urlencoded' }, 'grant_type=%ZZ'],
         ['inactive token json', `/issuer/${alternate.issuerId}/ToKeN/`, { 'content-type': 'application/json' }, '{'],
         ['unknown token json utf-16', `/issuer/${randomUUID()}/token`, { 'content-type': 'application/json; charset=utf-16' }, '{}'],
+        ['inactive token gzip header', `/issuer/${alternate.issuerId}/ToKeN/`, { 'content-type': 'application/x-www-form-urlencoded', 'content-encoding': 'gzip' }, encodedValidForm],
+        ['unknown token gzip header', `/issuer/${randomUUID()}/token`, { 'content-type': 'application/json', 'content-encoding': 'gzip' }, '{}'],
       ] as const) {
         const rejected = await fetch(`${origin}${path}`, { method: 'POST', headers, body });
         assert.equal(rejected.status, 404, label);
@@ -1077,6 +1080,7 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
             ['utf-16 charset', { 'content-type': 'application/json; charset=utf-16' }, '{}'],
             ['malformed utf-8 bytes', { 'content-type': 'application/json' }, malformedCredentialUtf8],
             ['duplicate json keys', { 'content-type': 'application/json' }, '{"credential_configuration_id":"membership","credential_configuration_id":"membership"}'],
+            ['gzip content-encoding', { 'content-type': 'application/json', 'content-encoding': 'gzip' }, '{}'],
           ] as const) {
             const rejected = await fetch(`${origin}/issuer/${candidateIssuerId}/${alias}`, { method: 'POST', headers, body });
             assert.equal(rejected.status, 404, `${candidateIssuerId} ${alias} ${label}`);
@@ -1182,6 +1186,7 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
               ['non-empty json', { 'content-type': 'application/json' }, '{}'],
               ['utf-16 charset', { 'content-type': 'application/json; charset=utf-16' }, ''],
               ['non-empty text', { 'content-type': 'text/plain' }, 'hello'],
+              ['gzip content-encoding', { 'content-type': 'application/json', 'content-encoding': 'gzip' }, '{}'],
             ] as const) {
               const rejected = await fetch(`${origin}/issuer/${candidateIssuerId}/${alias}`, { method: 'POST', headers, body });
               assert.equal(rejected.status, 404, `${candidateIssuerId} ${alias} ${label}`);
@@ -1232,6 +1237,7 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
           ['utf-16 charset', `${issuerPath}/nonce`, { 'content-type': 'application/json; charset=utf-16' }, ''],
           ['empty charset', `${issuerPath}/nonce`, { 'content-type': 'application/json; charset=' }, ''],
           ['unexpected query', `${issuerPath}/nonce?unexpected=1`, {}, ''],
+          ['gzip content-encoding', `${issuerPath}/nonce`, { 'content-type': 'application/json', 'content-encoding': 'gzip' }, '{}'],
         ] as const) {
           const rejected = await fetch(`${origin}${path}`, { method: 'POST', headers, body });
           assert.equal(rejected.status, 400, label);
@@ -1707,6 +1713,7 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
         for (const [headers, body] of [
           [{ 'content-type': 'application/json' }, '{'],
           [{ 'content-type': 'application/json; charset=utf-16' }, '{}'],
+          [{ 'content-type': 'application/x-www-form-urlencoded', 'content-encoding': 'gzip' }, 'response=placeholder'],
         ] as const) {
           const inactiveAuthorize = await fetch(`${origin}/verifier/${alternateVerifier.verifierId}/${alias}?session=${alternateRequest.verificationSession.id}`, { method: 'POST', headers, body });
           assert.equal(inactiveAuthorize.status, 404, alias);
