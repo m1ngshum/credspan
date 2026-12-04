@@ -31,6 +31,20 @@ test('signal and spawn failures emit only fixed diagnostic fields even when pers
   } finally { console.error = original; await rm(directory, { recursive: true, force: true }); }
 });
 
+test('apt pin/package lookup failures classify without leaking package or version names', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'credspan-peer-apt-diagnostic-')), messages = [], original = console.error;
+  console.error = message => messages.push(String(message));
+  try {
+    const stderr = "#5 6.495 E: Version '5.40.1-7ubuntu0.999' for 'perl-base' was not found\n";
+    await assert.rejects(buildCommand('image-build', process.execPath, ['-e', `process.stderr.write(${JSON.stringify(stderr)},()=>process.exit(1))`], { cwd: directory, logDirectory: directory }), /Peer build failed at image-build; sanitized diagnostic emitted/);
+    const text = messages.join('\n'), report = JSON.parse(messages[0]).peerBuildFailure;
+    assert.ok(!text.includes('5.40.1-7ubuntu0.999'));
+    assert.ok(!text.includes('perl-base'));
+    assert.equal(report.stage, 'image-build');
+    assert.ok(report.classifiedTail.some(entry => entry.stream === 'stderr' && entry.kinds.includes('apt-package-not-found')));
+  } finally { console.error = original; await rm(directory, { recursive: true, force: true }); }
+});
+
 test('successful command output remains local and invalid stage executes nothing', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'credspan-peer-diagnostic-'));
   try {
