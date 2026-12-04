@@ -1640,3 +1640,277 @@ test('issuer credential boundary enforces RFC 6750 Bearer syntax, DPoP rejection
     assert.equal(downstreamCalls, 4);
   } finally { await listener.close(); }
 });
+
+test('issuer nonce boundary enforces active issuer before body parsing and OpenID4VCI empty-body rules before nonce creation', async () => {
+  const { randomUUID } = await import('node:crypto');
+  const { request: httpRequest } = await import('node:http');
+  const { createConnection } = await import('node:net');
+  const express = (await import('express')).default;
+  const { installRequestBoundaries } = await import('../src/app.js');
+  const { isValidUtf8ContentType } = await import('../src/http.js');
+  const { installActiveIssuerGuard, validateNonceRequest } = await import('../src/runtime.js');
+
+  for (const valid of [
+    'application/json',
+    'application/x-www-form-urlencoded',
+    'text/plain; charset=utf-8',
+    'application/json; CHARSET="Utf-8"',
+    'application/json; extension="example; charset=utf-16"; charset=utf-8',
+  ]) assert.equal(isValidUtf8ContentType(valid), true, valid);
+  for (const invalid of [
+    '',
+    '   ',
+    '; charset=utf-8',
+    'application',
+    'application/json, text/plain',
+    'application / json',
+    'application/json; charset=utf-16',
+    'application/json; charset=',
+    'application/json; charset',
+    'application/json; charset=utf-8; CHARSET="UTF-8"',
+    'application/json; foo',
+  ]) assert.equal(isValidUtf8ContentType(invalid), false, invalid);
+
+  const server = express();
+  server.disable('x-powered-by');
+  let activeIssuerId = '';
+  let downstreamCalls = 0;
+
+  const listener = await new Promise<import('node:net').AddressInfo & { close: () => Promise<void> }>(resolve => {
+    const httpServer = server.listen(0, '127.0.0.1', () => {
+      const address = httpServer.address() as import('node:net').AddressInfo;
+      installRequestBoundaries(server, {
+        publicUrl: `http://127.0.0.1:${address.port}`,
+        hosted: false,
+        port: address.port,
+        apiKey: 'm'.repeat(32),
+      });
+      installActiveIssuerGuard(server, () => activeIssuerId);
+      server.post('/issuer/:issuerId/nonce', validateNonceRequest, (_request, response) => {
+        downstreamCalls++;
+        response.set({ 'Cache-Control': 'no-store', Pragma: 'no-cache' });
+        response.status(200).json({ c_nonce: `synthetic-nonce-${downstreamCalls}`, c_nonce_expires_in: 60 });
+      });
+      resolve({ ...address, close: () => new Promise(done => httpServer.close(() => done())) });
+    });
+  });
+
+  try {
+    const origin = `http://127.0.0.1:${listener.port}`;
+    const host = new URL(origin).host;
+    const assertPrivate = (headers: Headers | Record<string, string | string[] | undefined>) => {
+      if (headers instanceof Headers) {
+        assert.equal(headers.get('cache-control'), 'no-store');
+        assert.equal(headers.get('referrer-policy'), 'no-referrer');
+      } else {
+        assert.equal(headers['cache-control'], 'no-store');
+        assert.equal(headers['referrer-policy'], 'no-referrer');
+      }
+    };
+    const sendRaw = (
+      path: string,
+      headers: string[],
+      body?: string | Buffer,
+    ) => new Promise<{ status: number; headers: Record<string, string | string[] | undefined>; body: unknown }>((resolve, reject) => {
+      const req = httpRequest(`${origin}${path}`, {
+        method: 'POST',
+        headers: ['Host', host, ...headers],
+      }, async res => {
+        const chunks: Buffer[] = [];
+        for await (const chunk of res) chunks.push(chunk);
+        resolve({ status: res.statusCode!, headers: res.headers, body: JSON.parse(Buffer.concat(chunks).toString()) });
+      });
+      req.on('error', reject);
+      req.end(body);
+    });
+
+    const invalidRequests: Array<[string, Record<string, string>, string | Buffer<ArrayBuffer>]> = [
+      ['malformed JSON', { 'content-type': 'application/json' }, '{'],
+      ['non-empty JSON', { 'content-type': 'application/json' }, '{}'],
+      ['non-empty form', { 'content-type': 'application/x-www-form-urlencoded' }, 'grant_type=test'],
+      ['non-empty text', { 'content-type': 'text/plain' }, 'hello'],
+      ['utf-16 charset', { 'content-type': 'application/json; charset=utf-16' }, ''],
+      ['iso-8859-1 charset', { 'content-type': 'text/plain; charset=iso-8859-1' }, ''],
+      ['empty charset', { 'content-type': 'application/json; charset=' }, ''],
+      ['malformed param', { 'content-type': 'application/json; foo' }, ''],
+      ['malformed media list', { 'content-type': 'application/json, text/plain' }, ''],
+      ['malformed UTF-8 bytes', { 'content-type': 'application/json' }, Buffer.from([0xc3, 0x28])],
+    ];
+
+    // Pre-init and unknown/inactive issuers (including case/trailing-slash aliases) return 404 unknown_issuer before 400 checks.
+    for (const alias of ['nonce', 'NONCE', 'nonce/', 'NoNcE/']) {
+      for (const [label, headers, body] of invalidRequests) {
+        const preInit = await fetch(`${origin}/issuer/active-issuer/${alias}`, { method: 'POST', headers, body });
+        assert.equal(preInit.status, 404, `pre-init ${alias} ${label}`);
+        assertPrivate(preInit.headers);
+        assert.deepEqual(await preInit.json(), { error: 'unknown_issuer' });
+      }
+      const preInitQuery = await fetch(`${origin}/issuer/active-issuer/${alias}?unexpected=1`, { method: 'POST' });
+      assert.equal(preInitQuery.status, 404, `pre-init query ${alias}`);
+      assertPrivate(preInitQuery.headers);
+      assert.deepEqual(await preInitQuery.json(), { error: 'unknown_issuer' });
+
+      const preInitMultiCt = await sendRaw(
+        `/issuer/active-issuer/${alias}`,
+        ['Content-Type', 'application/json; charset=utf-8', 'Content-Type', 'application/json; charset=utf-16'],
+        '{}',
+      );
+      assert.equal(preInitMultiCt.status, 404, `pre-init multi-ct ${alias}`);
+      assertPrivate(preInitMultiCt.headers);
+      assert.deepEqual(preInitMultiCt.body, { error: 'unknown_issuer' });
+    }
+
+    activeIssuerId = 'active-issuer';
+    for (const alias of ['nonce', 'NONCE', 'nonce/', 'NoNcE/']) {
+      const inactiveIssuer = randomUUID();
+      for (const [label, headers, body] of invalidRequests) {
+        const inactive = await fetch(`${origin}/issuer/${inactiveIssuer}/${alias}`, { method: 'POST', headers, body });
+        assert.equal(inactive.status, 404, `inactive ${alias} ${label}`);
+        assertPrivate(inactive.headers);
+        assert.deepEqual(await inactive.json(), { error: 'unknown_issuer' });
+      }
+      const inactiveQuery = await fetch(`${origin}/issuer/${inactiveIssuer}/${alias}?unexpected=1`, { method: 'POST' });
+      assert.equal(inactiveQuery.status, 404, `inactive query ${alias}`);
+      assertPrivate(inactiveQuery.headers);
+      assert.deepEqual(await inactiveQuery.json(), { error: 'unknown_issuer' });
+
+      const inactiveMultiCt = await sendRaw(
+        `/issuer/${inactiveIssuer}/${alias}`,
+        ['Content-Type', 'application/json; charset=utf-8', 'Content-Type', 'application/json; charset=utf-16'],
+        '{}',
+      );
+      assert.equal(inactiveMultiCt.status, 404, `inactive multi-ct ${alias}`);
+      assertPrivate(inactiveMultiCt.headers);
+      assert.deepEqual(inactiveMultiCt.body, { error: 'unknown_issuer' });
+    }
+    assert.equal(downstreamCalls, 0);
+
+    const activePath = `/issuer/${activeIssuerId}/nonce`;
+    const activeUrl = `${origin}${activePath}`;
+
+    // Bodies > 32 KiB stay bounded at 413 invalid_body with privacy headers on both unknown and active issuers.
+    for (const path of [`/issuer/${randomUUID()}/nonce`, activePath]) {
+      const oversized = await fetch(`${origin}${path}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: 'x'.repeat(33 * 1024),
+      });
+      assert.equal(oversized.status, 413, path);
+      assertPrivate(oversized.headers);
+      assert.deepEqual(await oversized.json(), { error: 'invalid_body' });
+    }
+
+    // Pre-route 400 on the nonce path (such as unsupported Content-Encoding) maps to invalid_request.
+    const badEncoding = await sendRaw(
+      activePath,
+      ['Content-Encoding', 'gzip', 'Content-Type', 'application/json'],
+      '{}',
+    );
+    assert.equal(badEncoding.status, 400);
+    assertPrivate(badEncoding.headers);
+    assert.deepEqual(badEncoding.body, { error: 'invalid_request' });
+
+    // Unexpected query parameters on the active issuer return 400 invalid_request.
+    for (const query of ['?foo=bar', '?foo', '?&', '?']) {
+      const rejectedQuery = await fetch(`${activeUrl}${query}`, { method: 'POST' });
+      assert.equal(rejectedQuery.status, 400, query);
+      assertPrivate(rejectedQuery.headers);
+      assert.deepEqual(await rejectedQuery.json(), { error: 'invalid_request' });
+    }
+
+    // Multiple Content-Type header fields return 400 invalid_request.
+    for (const contentTypes of [
+      ['application/json; charset=utf-8', 'application/json; charset=utf-16'],
+      ['application/json', 'application/json'],
+      ['text/plain', 'application/x-www-form-urlencoded'],
+    ]) {
+      const rejectedMultiCt = await sendRaw(
+        activePath,
+        ['Content-Type', contentTypes[0], 'Content-Type', contentTypes[1]],
+      );
+      assert.equal(rejectedMultiCt.status, 400, contentTypes.join(' / '));
+      assertPrivate(rejectedMultiCt.headers);
+      assert.deepEqual(rejectedMultiCt.body, { error: 'invalid_request' });
+    }
+
+    // Malformed/non-UTF-8 Content-Type headers and non-empty bodies return 400 invalid_request.
+    for (const [label, contentType] of [
+      ['empty header', ''],
+      ['missing media type', '; charset=utf-8'],
+      ['missing subtype', 'application'],
+      ['comma media list', 'application/json, text/plain'],
+      ['iso-8859-1', 'application/json; charset=iso-8859-1'],
+      ['utf-16', 'application/json; charset=utf-16'],
+      ['utf-32', 'text/plain; charset=utf-32'],
+      ['unknown charset', 'application/json; charset=unknown-charset'],
+      ['empty charset', 'application/json; charset='],
+      ['empty quoted charset', 'application/json; charset=""'],
+      ['valueless charset', 'application/json; charset'],
+      ['repeated charset', 'application/json; charset=utf-8; CHARSET="UTF-8"'],
+      ['valueless param', 'application/json; foo'],
+      ['trailing chars after quote', 'application/json; charset="utf-8"extra'],
+      ['unclosed quote', 'application/json; charset="utf-8'],
+    ] as const) {
+      const rejectedCt = await sendRaw(activePath, ['Content-Type', contentType]);
+      assert.equal(rejectedCt.status, 400, label);
+      assertPrivate(rejectedCt.headers);
+      assert.deepEqual(rejectedCt.body, { error: 'invalid_request' }, label);
+    }
+
+    for (const [label, headers, body] of [
+      ['non-empty json object', ['Content-Type', 'application/json'], '{}'],
+      ['malformed json', ['Content-Type', 'application/json'], '{'],
+      ['whitespace only body', ['Content-Type', 'application/json'], '   '],
+      ['non-empty form', ['Content-Type', 'application/x-www-form-urlencoded'], 'a=b'],
+      ['non-empty text', ['Content-Type', 'text/plain'], 'hello'],
+      ['omitted content-type with body', [], 'hello'],
+      ['raw non-utf8 byte', [], Buffer.from([0xff])],
+    ] as const) {
+      const rejectedBody = await sendRaw(activePath, [...headers], body);
+      assert.equal(rejectedBody.status, 400, label);
+      assertPrivate(rejectedBody.headers);
+      assert.deepEqual(rejectedBody.body, { error: 'invalid_request' }, label);
+    }
+    assert.equal(downstreamCalls, 0);
+
+    // Valid empty POST requests (omitted Content-Type or single valid parameterless/UTF-8 Content-Type) reach downstream.
+    const validCases: Array<[string, Record<string, string>]> = [
+      [activePath, {}],
+      [`/issuer/${activeIssuerId}/NONCE`, {}],
+      [`/issuer/${activeIssuerId}/nonce/`, {}],
+      [`/issuer/${activeIssuerId}/NoNcE/`, { 'content-type': 'application/json' }],
+      [activePath, { 'content-type': 'application/json; charset=utf-8' }],
+      [activePath, { 'content-type': 'application/x-www-form-urlencoded; CHARSET="Utf-8"' }],
+      [activePath, { 'content-type': 'text/plain; extension="example; charset=utf-16"; charset=utf-8' }],
+    ];
+    for (const [path, headers] of validCases) {
+      const accepted = await fetch(`${origin}${path}`, { method: 'POST', headers });
+      assert.equal(accepted.status, 200, `${path} ${JSON.stringify(headers)}`);
+      assertPrivate(accepted.headers);
+      assert.equal(accepted.headers.get('pragma'), 'no-cache');
+      assert.deepEqual(await accepted.json(), { c_nonce: `synthetic-nonce-${downstreamCalls}`, c_nonce_expires_in: 60 });
+    }
+
+    // Bodyless HTTP/1.1 POST without Content-Length (as sent by curl -X POST) also succeeds.
+    const rawEmptyPost = await new Promise<{ statusLine: string; headers: string; body: unknown }>((resolve, reject) => {
+      const socket = createConnection({ host: '127.0.0.1', port: listener.port }, () => {
+        socket.write(`POST ${activePath} HTTP/1.1\r\nHost: ${host}\r\nConnection: close\r\n\r\n`);
+      });
+      const chunks: Buffer[] = [];
+      socket.on('data', chunk => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+      socket.on('error', reject);
+      socket.on('end', () => {
+        const raw = Buffer.concat(chunks).toString('utf8');
+        const [head, bodyText] = raw.split('\r\n\r\n');
+        const [statusLine, ...headerLines] = head.split('\r\n');
+        resolve({ statusLine, headers: headerLines.join('\n').toLowerCase(), body: JSON.parse(bodyText) });
+      });
+    });
+    assert.match(rawEmptyPost.statusLine, /^HTTP\/1\.1 200 /);
+    assert.match(rawEmptyPost.headers, /cache-control: no-store/);
+    assert.match(rawEmptyPost.headers, /referrer-policy: no-referrer/);
+    assert.match(rawEmptyPost.headers, /pragma: no-cache/);
+    assert.deepEqual(rawEmptyPost.body, { c_nonce: `synthetic-nonce-${downstreamCalls}`, c_nonce_expires_in: 60 });
+    assert.equal(downstreamCalls, validCases.length + 1);
+  } finally { await listener.close(); }
+});

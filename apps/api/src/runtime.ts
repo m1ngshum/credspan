@@ -13,7 +13,7 @@ import { createVerificationPolicy, credentialRecordId, MEMBERSHIP_HOLDER_ALGORIT
 import { createFence, assertMaintenanceLock } from './control.js';
 import type { Config } from './config.js';
 import { CREDENTIAL_LIFETIME_SECONDS, validateMembership, membershipMetadata, installIssuanceBoundaries, issuanceClaimId } from './issuance.js';
-import { hasDuplicateJsonMembers, hasValidUtf8Charset, parseStrictUrlencodedForm } from './http.js';
+import { hasDuplicateJsonMembers, hasValidUtf8Charset, isValidUtf8ContentType, parseStrictUrlencodedForm } from './http.js';
 
 export const VCT = 'urn:credspan:sandbox-membership';
 export const IDENTITY_RECORD = 'credspan:identity:v1';
@@ -164,6 +164,34 @@ export const validateTokenRequest: RequestHandler = (request, response, next) =>
   }
   // Ignore unrecognized parameters (OpenID4VCI §6.1) and omit empty client_id (RFC 6749 §3.2).
   request.body = { grant_type: PREAUTHORIZED, 'pre-authorized_code': code, ...(clientId && { client_id: clientId }) };
+  next();
+};
+
+/** Validate the OpenID4VCI §7.1 nonce request envelope and empty body before nonce creation. */
+export const validateNonceRequest: RequestHandler = (request, response, next) => {
+  response.setHeader('Cache-Control', 'no-store');
+  response.setHeader('Referrer-Policy', 'no-referrer');
+  const reject = () => {
+    response.status(400).json({ error: 'invalid_request' });
+  };
+  if (request.url.includes('?') || Object.keys(request.query).length > 0) {
+    reject();
+    return;
+  }
+  const contentTypes = request.headersDistinct['content-type'];
+  if (contentTypes && (contentTypes.length !== 1 || !isValidUtf8ContentType(contentTypes[0]))) {
+    reject();
+    return;
+  }
+  const hasEmptyBody =
+    (Buffer.isBuffer(request.body) && request.body.length === 0) ||
+    (request.body === undefined &&
+      request.headers['transfer-encoding'] === undefined &&
+      request.headers['content-length'] === undefined);
+  if (!hasEmptyBody) {
+    reject();
+    return;
+  }
   next();
 };
 
@@ -417,6 +445,7 @@ export async function createRuntime(app: Express, config: Config, maintenance?: 
   });
   app.post(issuerRoute(issuerConfig.accessTokenEndpointPath), validateTokenRequest);
   app.post(issuerRoute(issuerConfig.credentialEndpointPath), validateCredentialRequest);
+  app.post(issuerRoute(issuerConfig.nonceEndpointPath), validateNonceRequest);
   app.post(verifierRoute(verifierConfig.authorizationEndpoint), validateAuthorizationRequest);
   try {
   if (maintenance?.operation === 'provision') await agent.modules.askar.provisionStore();
