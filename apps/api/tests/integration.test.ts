@@ -362,6 +362,7 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
         const response = await fetch(endpoint, { method: 'POST', body });
         assert.equal(response.status, 200, `empty ${parameter}`);
         assertPrivateHeaders(response);
+        assert.equal(response.headers.get('pragma'), 'no-cache');
         assert.equal(typeof (await response.json()).access_token, 'string');
       }
     });
