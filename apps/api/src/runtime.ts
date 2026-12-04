@@ -8,7 +8,7 @@ import { AskarModule } from '@credo-ts/askar';
 import { NativeAskar } from '@openwallet-foundation/askar-nodejs';
 import { OpenId4VcModule, OpenId4VcIssuerService, OpenId4VpVerifierService, OpenId4VcVerificationSessionState, type OpenId4VcVerificationTypes } from '@credo-ts/openid4vc';
 import { Oauth2ServerErrorResponseError } from '@openid4vc/oauth2';
-import type { Express, RequestHandler } from 'express';
+import type { Express, RequestHandler, Response as ExpressResponse } from 'express';
 import { createVerificationPolicy, credentialRecordId, MEMBERSHIP_HOLDER_ALGORITHM, validateMembershipPresentationHeaders, validateStatusToken, type VerificationPolicy } from './verification.js';
 import { createFence, assertMaintenanceLock } from './control.js';
 import type { Config } from './config.js';
@@ -286,16 +286,34 @@ export function installStatusListRoute(
 const AUTHORIZE_UUID_REGEXP = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const COMPACT_JWE_REGEXP = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
 
+function hasEmptyEntitySegment(path: string) {
+  return path === '/' || path.startsWith('//');
+}
+
 /** Restrict verifier routes to the configured active verifier. */
 export function installActiveVerifierGuard(
   app: Express,
   resolveActiveVerifierId: () => string,
   basePath = '/verifier',
 ) {
-  const verifierPath = `${basePath.replace(/\/+$/, '')}/:verifierId`;
+  const normalizedBase = basePath.replace(/\/+$/, '');
+  const verifierPath = `${normalizedBase}/:verifierId`;
+  const rejectUnknownVerifier = (response: ExpressResponse) => {
+    response.setHeader('Cache-Control', 'no-store');
+    response.setHeader('Referrer-Policy', 'no-referrer');
+    response.status(404).json({ error: 'unknown_verifier' });
+  };
+  // Reject mount-root and empty first-segment requests before Credo's router throws getRequestContext() 500s.
+  app.use(normalizedBase, (request, response, next) => {
+    if (hasEmptyEntitySegment(request.path)) {
+      rejectUnknownVerifier(response);
+      return;
+    }
+    next();
+  });
   app.use(verifierPath, (request, response, next) => {
     if (request.params.verifierId !== resolveActiveVerifierId()) {
-      response.status(404).json({ error: 'unknown_verifier' });
+      rejectUnknownVerifier(response);
       return;
     }
     next();
@@ -474,9 +492,9 @@ export function installCredoBodyShield(
   issuerBasePath = '/issuer',
   verifierBasePath = '/verifier',
 ) {
-  const issuerPath = `${issuerBasePath.replace(/\/+$/, '')}/:issuerId`;
-  const verifierPath = `${verifierBasePath.replace(/\/+$/, '')}/:verifierId`;
-  app.use([issuerPath, verifierPath], discardUnexpectedProtocolBody);
+  const normalizedIssuerBase = issuerBasePath.replace(/\/+$/, '');
+  const normalizedVerifierBase = verifierBasePath.replace(/\/+$/, '');
+  app.use([normalizedIssuerBase, normalizedVerifierBase], discardUnexpectedProtocolBody);
 }
 
 /** Restrict issuer operational and discovery routes to the configured active issuer. */
@@ -485,16 +503,35 @@ export function installActiveIssuerGuard(
   resolveActiveIssuerId: () => string,
   basePath = '/issuer',
 ) {
-  const issuerPath = `${basePath.replace(/\/+$/, '')}/:issuerId`;
-  const guard: RequestHandler = (request, response, next) => {
-    if (request.params.issuerId !== resolveActiveIssuerId()) {
-      response.setHeader('Cache-Control', 'no-store');
-      response.status(404).json({ error: 'unknown_issuer' });
+  const normalizedBase = basePath.replace(/\/+$/, '');
+  const issuerPath = `${normalizedBase}/:issuerId`;
+  const rejectUnknownIssuer = (response: ExpressResponse) => {
+    response.setHeader('Cache-Control', 'no-store');
+    response.status(404).json({ error: 'unknown_issuer' });
+  };
+  // Reject mount-root and empty first-segment requests before Credo's router throws getRequestContext() 500s.
+  const emptySegmentGuard: RequestHandler = (request, response, next) => {
+    if (hasEmptyEntitySegment(request.path)) {
+      rejectUnknownIssuer(response);
       return;
     }
     next();
   };
-  // Credo 0.7.5 mounts canonical issuer and OAuth authorization server metadata at root /.well-known routes.
+  const guard: RequestHandler = (request, response, next) => {
+    if (request.params.issuerId !== resolveActiveIssuerId()) {
+      rejectUnknownIssuer(response);
+      return;
+    }
+    next();
+  };
+  // Credo 0.7.5 mounts issuerContextRouter at basePath and canonical metadata at root /.well-known routes.
+  for (const rootPath of [
+    normalizedBase,
+    `/.well-known/openid-credential-issuer${normalizedBase}`,
+    `/.well-known/oauth-authorization-server${normalizedBase}`,
+  ]) {
+    app.use(rootPath, emptySegmentGuard);
+  }
   for (const path of [
     issuerPath,
     `/.well-known/openid-credential-issuer${issuerPath}`,

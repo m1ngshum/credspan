@@ -2204,8 +2204,68 @@ test('body parser scoping, entity/disabled-endpoint guards, and Credo router bod
       `/issuer/${issuerId}${endpoint.toUpperCase()}/`,
     ]);
 
+  const oversizedBody = 'x'.repeat(33 * 1024);
+  const issuerRootAndEmptyPaths = [
+    '/issuer',
+    '/issuer/',
+    '/ISSUER',
+    '/ISSUER/',
+    '/issuer//jwks',
+    '/issuer//token',
+    '/issuer//credential',
+    '/issuer//nonce',
+    '/issuer///jwks',
+  ];
+  const issuerWellKnownRootPaths = [
+    '/.well-known/openid-credential-issuer/issuer',
+    '/.well-known/openid-credential-issuer/issuer/',
+    '/.well-known/oauth-authorization-server/issuer',
+    '/.well-known/oauth-authorization-server/issuer/',
+  ];
+  const verifierRootAndEmptyPaths = [
+    '/verifier',
+    '/verifier/',
+    '/VERIFIER',
+    '/VERIFIER/',
+    '/verifier//authorize',
+    `/verifier//authorization-requests/${activeRequestId}`,
+  ];
+  const assertRootAndEmptySegmentGuards = async (phase: string) => {
+    const bodyCases: Array<[string, Record<string, string>, string | undefined]> = [
+      ['empty', {}, undefined],
+      ...malformedPayloads,
+      ['oversized json', { 'content-type': 'application/json' }, oversizedBody],
+    ];
+    for (const [label, headers, body] of bodyCases) {
+      for (const path of issuerRootAndEmptyPaths) {
+        for (const method of ['GET', 'POST']) {
+          const res = await sendRaw(method, path, headers, body);
+          assert.equal(res.status, 404, `${phase} ${method} ${path} (${label}): ${res.text}`);
+          assert.equal(res.headers['cache-control'], 'no-store', `${phase} ${method} ${path}`);
+          assert.deepEqual(JSON.parse(res.text), { error: 'unknown_issuer' });
+        }
+      }
+      for (const path of issuerWellKnownRootPaths) {
+        const res = await sendRaw('GET', path, headers, body);
+        assert.equal(res.status, 404, `${phase} GET ${path} (${label}): ${res.text}`);
+        assert.equal(res.headers['cache-control'], 'no-store', `${phase} GET ${path}`);
+        assert.deepEqual(JSON.parse(res.text), { error: 'unknown_issuer' });
+      }
+      for (const path of verifierRootAndEmptyPaths) {
+        for (const method of ['GET', 'POST']) {
+          const res = await sendRaw(method, path, headers, body);
+          assert.equal(res.status, 404, `${phase} ${method} ${path} (${label}): ${res.text}`);
+          assert.equal(res.headers['cache-control'], 'no-store', `${phase} ${method} ${path}`);
+          assert.equal(res.headers['referrer-policy'], 'no-referrer', `${phase} ${method} ${path}`);
+          assert.deepEqual(JSON.parse(res.text), { error: 'unknown_verifier' });
+        }
+      }
+    }
+  };
+
   try {
-    // 1. Pre-init: unknown_issuer on all 6 disabled endpoints, arbitrary subpaths, discovery, offers, jwks; unknown_verifier on verifier subpaths; unknown_cohort on status-lists.
+    // 1. Pre-init: unknown_issuer on mount-root/empty-segment paths, disabled endpoints, arbitrary subpaths, discovery, offers, jwks; unknown_verifier on verifier paths; unknown_cohort on status-lists.
+    await assertRootAndEmptySegmentGuards('pre-init');
     for (const [label, headers, body] of malformedPayloads) {
       for (const path of [
         ...disabledEndpointPaths(activeIssuer),
@@ -2258,6 +2318,9 @@ test('body parser scoping, entity/disabled-endpoint guards, and Credo router bod
     currentIssuerId = activeIssuer;
     currentVerifierId = activeVerifier;
     currentCohort = activeCohort;
+
+    // Mount-root and empty-segment paths remain 404 unknown_issuer / unknown_verifier after activation.
+    await assertRootAndEmptySegmentGuards('post-init');
 
     // Unknown/inactive issuer and verifier remain 404 unknown_issuer / unknown_verifier even with malformed bodies.
     for (const [label, headers, body] of malformedPayloads) {
@@ -2340,15 +2403,28 @@ test('body parser scoping, entity/disabled-endpoint guards, and Credo router bod
     }
 
     // 3. Shield enforces 32 KiB limit cleanly (413 invalid_body, never Credo 500 or 1mb/5mb parser).
-    const oversizedBody = 'x'.repeat(33 * 1024);
     for (const [method, path] of [
       ['GET', `/issuer/${activeIssuer}/jwks`],
       ['GET', `/verifier/${activeVerifier}/authorization-requests/${activeRequestId}`],
       ['POST', `/issuer/${activeIssuer}/arbitrary`],
+      ['GET', `/issuer/${activeIssuer}`],
+      ['POST', `/issuer/${activeIssuer}/`],
+      ['GET', `/issuer/${activeIssuer}//jwks`],
+      ['POST', `/verifier/${activeVerifier}`],
     ]) {
       const oversized = await sendRaw(method, path, { 'content-type': 'application/json' }, oversizedBody);
       assert.equal(oversized.status, 413, `${method} ${path}`);
       assert.deepEqual(JSON.parse(oversized.text), { error: 'invalid_body' });
+    }
+    for (const [method, path] of [
+      ['GET', `/issuer/${activeIssuer}`],
+      ['POST', `/issuer/${activeIssuer}/`],
+      ['GET', `/issuer/${activeIssuer}//jwks`],
+      ['GET', `/verifier/${activeVerifier}`],
+      ['POST', `/verifier/${activeVerifier}/`],
+    ]) {
+      const smallUnexpected = await sendRaw(method, path, { 'content-type': 'application/json' }, '{');
+      assert.equal(smallUnexpected.status, 404, `${method} ${path}: ${smallUnexpected.text}`);
     }
 
     // 4. POST /api management 401-before-parse and authenticated 400/413 invalid_body contracts still hold.
@@ -2418,5 +2494,86 @@ test('body parser scoping, entity/disabled-endpoint guards, and Credo router bod
   } finally {
     await app.close();
     if (httpServer.listening) await new Promise<void>(done => httpServer.close(() => done()));
+  }
+});
+
+test('installCredoBodyShield bounds issuer and verifier base mounts at 32 KiB even without entity guards', async () => {
+  const { request: httpRequest } = await import('node:http');
+  const express = (await import('express')).default;
+  const { ConsoleLogger, LogLevel } = await import('@credo-ts/core');
+  const { OpenId4VcIssuerModule, OpenId4VcVerifierModule } = await import('@credo-ts/openid4vc');
+  const { installRequestBoundaries } = await import('../src/app.js');
+  const { installCredoBodyShield } = await import('../src/runtime.js');
+
+  const server = express();
+  server.disable('x-powered-by');
+  const port = await new Promise<number>(resolve => {
+    const probe = server.listen(0, '127.0.0.1', () => {
+      const address = probe.address() as import('node:net').AddressInfo;
+      probe.close(() => resolve(address.port));
+    });
+  });
+
+  const origin = `http://127.0.0.1:${port}`;
+  installRequestBoundaries(server, {
+    publicUrl: origin,
+    hosted: false,
+    port,
+    apiKey: 'm'.repeat(32),
+  });
+  installCredoBodyShield(server);
+
+  const mockContext = { config: { logger: new ConsoleLogger(LogLevel.Off) } };
+  await new OpenId4VcIssuerModule({
+    app: server,
+    baseUrl: `${origin}/issuer`,
+    credentialRequestToCredentialMapper: async () => { throw Error('Unused'); },
+  }).initialize(mockContext as never);
+  await new OpenId4VcVerifierModule({
+    app: server,
+    baseUrl: `${origin}/verifier`,
+  }).initialize(mockContext as never);
+
+  const httpServer = await new Promise<import('node:http').Server>(resolve => {
+    const started = server.listen(port, '127.0.0.1', () => resolve(started));
+  });
+
+  try {
+    const oversizedBody = 'x'.repeat(33 * 1024);
+    for (const [method, path, expectReferrer] of [
+      ['GET', '/issuer', false],
+      ['POST', '/issuer', false],
+      ['GET', '/issuer/', false],
+      ['POST', '/issuer/', false],
+      ['GET', '/issuer//jwks', false],
+      ['POST', '/issuer//token', false],
+      ['GET', '/verifier', true],
+      ['POST', '/verifier', true],
+      ['GET', '/verifier/', true],
+      ['POST', '/verifier/', true],
+    ] as const) {
+      const res = await new Promise<{ status: number; headers: Record<string, string | string[] | undefined>; text: string }>((resolve, reject) => {
+        const req = httpRequest(`${origin}${path}`, {
+          method,
+          headers: [
+            'Host', new URL(origin).host,
+            'Content-Type', 'application/json',
+            'Content-Length', String(Buffer.byteLength(oversizedBody)),
+          ],
+        }, async response => {
+          const chunks: Buffer[] = [];
+          for await (const chunk of response) chunks.push(chunk);
+          resolve({ status: response.statusCode!, headers: response.headers, text: Buffer.concat(chunks).toString('utf8') });
+        });
+        req.on('error', reject);
+        req.end(oversizedBody);
+      });
+      assert.equal(res.status, 413, `${method} ${path}: ${res.text}`);
+      assert.equal(res.headers['cache-control'], 'no-store', `${method} ${path}`);
+      if (expectReferrer) assert.equal(res.headers['referrer-policy'], 'no-referrer', `${method} ${path}`);
+      assert.deepEqual(JSON.parse(res.text), { error: 'invalid_body' });
+    }
+  } finally {
+    await new Promise<void>(done => httpServer.close(() => done()));
   }
 });

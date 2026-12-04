@@ -888,6 +888,42 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
         assert.equal(unknownStatusWithBody.headers['cache-control'], 'no-store');
         assert.deepEqual(JSON.parse(unknownStatusWithBody.text), { error: 'unknown_cohort' });
       }
+      const oversizedMountBody = 'x'.repeat(33 * 1024);
+      const sendMountRequest = (method: string, path: string, contentType: string, body: string) =>
+        new Promise<{ status: number; headers: Record<string, string | string[] | undefined>; text: string }>((resolve, reject) => {
+          const req = httpRequest(`${origin}${path}`, {
+            method,
+            headers: ['Host', new URL(origin).host, 'Content-Type', contentType, 'Content-Length', String(Buffer.byteLength(body))],
+          }, async res => {
+            const chunks: Buffer[] = [];
+            for await (const chunk of res) chunks.push(chunk);
+            resolve({ status: res.statusCode!, headers: res.headers, text: Buffer.concat(chunks).toString('utf8') });
+          });
+          req.on('error', reject);
+          req.end(body);
+        });
+      for (const [contentType, body] of [
+        ['application/json', '{'],
+        ['application/json; charset=utf-16', '{}'],
+        ['application/x-www-form-urlencoded; charset=utf-16', 'a=%ZZ'],
+        ['application/json', oversizedMountBody],
+      ] as const) {
+        for (const method of ['GET', 'POST']) {
+          for (const path of ['/issuer', '/issuer/', '/issuer//jwks', '/issuer//token']) {
+            const rejected = await sendMountRequest(method, path, contentType, body);
+            assert.equal(rejected.status, 404, `${method} ${path} ${contentType}`);
+            assert.equal(rejected.headers['cache-control'], 'no-store', `${method} ${path}`);
+            assert.deepEqual(JSON.parse(rejected.text), { error: 'unknown_issuer' });
+          }
+          for (const path of ['/verifier', '/verifier/']) {
+            const rejected = await sendMountRequest(method, path, contentType, body);
+            assert.equal(rejected.status, 404, `${method} ${path} ${contentType}`);
+            assert.equal(rejected.headers['cache-control'], 'no-store', `${method} ${path}`);
+            assert.equal(rejected.headers['referrer-policy'], 'no-referrer', `${method} ${path}`);
+            assert.deepEqual(JSON.parse(rejected.text), { error: 'unknown_verifier' });
+          }
+        }
+      }
       const foreignGrant = alternateOffer.issuanceSession.credentialOfferPayload.grants?.['urn:ietf:params:oauth:grant-type:pre-authorized_code']; assert.ok(foreignGrant);
       const foreignResponse = await token(issuer, foreignGrant['pre-authorized_code']);
       assert.equal(foreignResponse.status, 400, 'A foreign issuer grant at the active endpoint is a protocol rejection');
