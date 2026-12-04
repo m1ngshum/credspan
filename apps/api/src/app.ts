@@ -141,8 +141,12 @@ function readRawProtocolBody(
     next({ type: 'request.size.invalid' });
     return;
   }
+  if (expectedLength !== undefined && expectedLength > MAX_PROTOCOL_BODY_BYTES) {
+    request.pause();
+    next({ type: 'entity.too.large' });
+    return;
+  }
 
-  let tooLarge = expectedLength !== undefined && expectedLength > MAX_PROTOCOL_BODY_BYTES;
   let received = 0;
   let settled = false;
   const chunks: Buffer[] = [];
@@ -164,20 +168,16 @@ function readRawProtocolBody(
     if (settled) return;
     const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     received += buffer.length;
-    if (tooLarge) return;
     if (received > MAX_PROTOCOL_BODY_BYTES) {
-      tooLarge = true;
       chunks.length = 0;
+      request.pause();
+      finishWithError({ type: 'entity.too.large' });
       return;
     }
     chunks.push(buffer);
   };
   const onEnd = () => {
     if (settled) return;
-    if (tooLarge) {
-      finishWithError({ type: 'entity.too.large' });
-      return;
-    }
     if (expectedLength !== undefined && received !== expectedLength) {
       finishWithError({ type: 'request.size.invalid' });
       return;
@@ -188,7 +188,7 @@ function readRawProtocolBody(
     next();
   };
   const onError = () => {
-    finishWithError({ type: tooLarge ? 'entity.too.large' : 'entity.parse.failed' });
+    finishWithError({ type: 'entity.parse.failed' });
   };
   const onAborted = () => {
     finishWithError({ type: 'request.aborted' });
@@ -239,6 +239,10 @@ export function installBodyParsers(server: express.Express) {
       CREDENTIAL_ENDPOINT_PATH.test(request.path) && request.is('application/json');
     const malformedAuthorizeForm = status === 400 && isPost &&
       AUTHORIZE_ENDPOINT_PATH.test(request.path) && request.is('application/x-www-form-urlencoded');
+    if (status === 413 || !request.readableEnded) {
+      response.setHeader('Connection', 'close');
+      response.once('finish', () => request.destroy());
+    }
     response.status(status).json({
       error: malformedTokenBody || malformedNonceBody || malformedAuthorizeForm
         ? 'invalid_request'

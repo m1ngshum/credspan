@@ -2930,3 +2930,262 @@ test('installCredoBodyShield bounds issuer and verifier base mounts at 32 KiB ev
     await new Promise<void>(done => httpServer.close(() => done()));
   }
 });
+
+test('readRawProtocolBody fails fast and closes TCP socket when Content-Length or chunked body exceeds 32 KiB', async () => {
+  const { randomUUID } = await import('node:crypto');
+  const { createConnection } = await import('node:net');
+  const express = (await import('express')).default;
+  const { installRequestBoundaries } = await import('../src/app.js');
+  const {
+    installActiveIssuerGuard,
+    installActiveVerifierGuard,
+    installCredoBodyShield,
+    installDisabledIssuerEndpoints,
+    validateAuthorizationRequest,
+    validateCredentialRequest,
+    validateNonceRequest,
+    validateTokenRequest,
+  } = await import('../src/runtime.js');
+
+  const server = express();
+  server.disable('x-powered-by');
+  const port = await new Promise<number>(resolve => {
+    const probe = server.listen(0, '127.0.0.1', () => {
+      const address = probe.address() as import('node:net').AddressInfo;
+      probe.close(() => resolve(address.port));
+    });
+  });
+
+  const origin = `http://127.0.0.1:${port}`;
+  const host = new URL(origin).host;
+  const activeIssuer = 'active-issuer';
+  const inactiveIssuer = randomUUID();
+  const activeVerifier = 'active-verifier';
+  const inactiveVerifier = randomUUID();
+  let downstreamCalls = 0;
+
+  installRequestBoundaries(server, {
+    publicUrl: origin,
+    hosted: false,
+    port,
+    apiKey: 'm'.repeat(32),
+  });
+  installActiveVerifierGuard(server, () => activeVerifier);
+  installActiveIssuerGuard(server, () => activeIssuer);
+  installDisabledIssuerEndpoints(server);
+  for (const [path, validator] of [
+    ['/issuer/:issuerId/token', validateTokenRequest],
+    ['/issuer/:issuerId/credential', validateCredentialRequest],
+    ['/issuer/:issuerId/nonce', validateNonceRequest],
+    ['/verifier/:verifierId/authorize', validateAuthorizationRequest],
+  ] as const) {
+    server.post(path, validator, (_request, response) => {
+      downstreamCalls++;
+      response.status(200).json({ ok: true });
+    });
+  }
+  installCredoBodyShield(server);
+
+  const httpServer = await new Promise<import('node:http').Server>(resolve => {
+    const started = server.listen(port, '127.0.0.1', () => resolve(started));
+  });
+
+  const sendPartialRawRequest = (payload: string, label: string, delayedPayload?: string) =>
+    new Promise<{
+      statusLine: string;
+      headers: Record<string, string>;
+      body: unknown;
+      closed: boolean;
+    }>((resolve, reject) => {
+      const chunks: Buffer[] = [];
+      let settled = false;
+      let delayedTimer: NodeJS.Timeout | undefined;
+      const socket = createConnection({ host: '127.0.0.1', port }, () => {
+        socket.write(payload);
+        if (delayedPayload !== undefined) {
+          delayedTimer = setTimeout(() => {
+            if (!settled && !socket.destroyed) socket.write(delayedPayload);
+          }, 15);
+          delayedTimer.unref();
+        }
+      });
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        if (delayedTimer) clearTimeout(delayedTimer);
+        socket.destroy();
+        reject(new Error(`Timed out waiting for fail-fast 413/close on ${label}`));
+      }, 1500);
+      timer.unref();
+      socket.on('data', chunk => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+      socket.on('error', error => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (delayedTimer) clearTimeout(delayedTimer);
+        reject(error);
+      });
+      socket.on('close', () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (delayedTimer) clearTimeout(delayedTimer);
+        const raw = Buffer.concat(chunks).toString('utf8');
+        const separatorIndex = raw.indexOf('\r\n\r\n');
+        assert.notEqual(separatorIndex, -1, `Expected HTTP response headers on ${label}, got: ${JSON.stringify(raw)}`);
+        const head = raw.slice(0, separatorIndex);
+        const bodyText = raw.slice(separatorIndex + 4);
+        const [statusLine, ...headerLines] = head.split('\r\n');
+        const headers: Record<string, string> = {};
+        for (const line of headerLines) {
+          const colon = line.indexOf(':');
+          if (colon !== -1) headers[line.slice(0, colon).trim().toLowerCase()] = line.slice(colon + 1).trim().toLowerCase();
+        }
+        resolve({ statusLine, headers, body: JSON.parse(bodyText), closed: true });
+      });
+    });
+
+  const assertFailFast413 = (
+    response: { statusLine: string; headers: Record<string, string>; body: unknown; closed: boolean },
+    label: string,
+  ) => {
+    assert.match(response.statusLine, /^HTTP\/1\.1 413 /, label);
+    assert.equal(response.headers['connection'], 'close', label);
+    assert.equal(response.headers['cache-control'], 'no-store', label);
+    assert.equal(response.headers['referrer-policy'], 'no-referrer', label);
+    assert.deepEqual(response.body, { error: 'invalid_body' }, label);
+    assert.equal(response.closed, true, label);
+  };
+
+  try {
+    const routes: Array<[string, string]> = [
+      [`/issuer/${activeIssuer}/token`, 'application/x-www-form-urlencoded'],
+      [`/issuer/${inactiveIssuer}/token`, 'application/x-www-form-urlencoded'],
+      [`/issuer/${activeIssuer}/credential`, 'application/json'],
+      [`/issuer/${inactiveIssuer}/credential`, 'application/json'],
+      [`/issuer/${activeIssuer}/nonce`, 'application/json'],
+      [`/issuer/${inactiveIssuer}/nonce`, 'application/json'],
+      [`/verifier/${activeVerifier}/authorize`, 'application/x-www-form-urlencoded'],
+      [`/verifier/${inactiveVerifier}/authorize`, 'application/x-www-form-urlencoded'],
+    ];
+
+    const chunk16K = `${(16 * 1024).toString(16)}\r\n${'a'.repeat(16 * 1024)}\r\n`;
+    const chunk16KPlus1 = `${(16 * 1024 + 1).toString(16)}\r\n${'b'.repeat(16 * 1024 + 1)}\r\n`;
+
+    for (const [path, contentType] of routes) {
+      for (const contentEncoding of [undefined, 'gzip'] as const) {
+        const encodingHeader = contentEncoding ? `Content-Encoding: ${contentEncoding}\r\n` : '';
+        const baseHeaders =
+          `POST ${path} HTTP/1.1\r\n` +
+          `Host: ${host}\r\n` +
+          `Content-Type: ${contentType}\r\n` +
+          encodingHeader +
+          `Connection: keep-alive\r\n`;
+
+        // 1. Content-Length: 104857600 with headers only (no body bytes, socket kept open).
+        const headersOnly = await sendPartialRawRequest(
+          `${baseHeaders}Content-Length: 104857600\r\n\r\n`,
+          `${path} headers-only encoding=${String(contentEncoding)}`,
+        );
+        assertFailFast413(headersOnly, `${path} headers-only encoding=${String(contentEncoding)}`);
+
+        // 2. Content-Length: 104857600 with 1 byte of body and socket kept open.
+        const oneByte = await sendPartialRawRequest(
+          `${baseHeaders}Content-Length: 104857600\r\n\r\nx`,
+          `${path} 1-byte encoding=${String(contentEncoding)}`,
+        );
+        assertFailFast413(oneByte, `${path} 1-byte encoding=${String(contentEncoding)}`);
+
+        // 3. Transfer-Encoding: chunked exceeding 32 KiB without terminating 0\r\n\r\n chunk.
+        const chunked = await sendPartialRawRequest(
+          `${baseHeaders}Transfer-Encoding: chunked\r\n\r\n${chunk16K}${chunk16KPlus1}`,
+          `${path} chunked encoding=${String(contentEncoding)}`,
+        );
+        assertFailFast413(chunked, `${path} chunked encoding=${String(contentEncoding)}`);
+      }
+    }
+
+    // 4. Trickling chunked body across separate TCP writes fails fast when the second chunk exceeds 32 KiB.
+    const tricklingChunked = await sendPartialRawRequest(
+      `POST /issuer/${activeIssuer}/TOKEN/ HTTP/1.1\r\n` +
+      `Host: ${host}\r\n` +
+      `Content-Type: application/x-www-form-urlencoded\r\n` +
+      `Transfer-Encoding: chunked\r\n` +
+      `Connection: keep-alive\r\n\r\n` +
+      chunk16K,
+      'trickling chunked alias',
+      chunk16KPlus1,
+    );
+    assertFailFast413(tricklingChunked, 'trickling chunked alias');
+
+    // Bodies <= 32 KiB still buffer intact on inactive entity routes so 404 entity guards run and keep-alive works.
+    const exactLimitBody = 'x'.repeat(32 * 1024);
+    const keepAliveResult = await new Promise<{ firstHead: string; firstBody: unknown; secondHead: string; secondBody: unknown }>((resolve, reject) => {
+      const socket = createConnection({ host: '127.0.0.1', port }, () => {
+        socket.write(
+          `POST /issuer/${inactiveIssuer}/token HTTP/1.1\r\n` +
+          `Host: ${host}\r\n` +
+          `Content-Type: application/x-www-form-urlencoded\r\n` +
+          `Content-Encoding: gzip\r\n` +
+          `Content-Length: ${Buffer.byteLength(exactLimitBody)}\r\n` +
+          `Connection: keep-alive\r\n\r\n` +
+          exactLimitBody,
+        );
+      });
+      let buffer = '';
+      let sentSecond = false;
+      let firstHead = '';
+      let firstBody: unknown;
+      const timer = setTimeout(() => {
+        socket.destroy();
+        reject(new Error('Timed out waiting for keep-alive 404 check'));
+      }, 1500);
+      timer.unref();
+      socket.on('error', error => {
+        clearTimeout(timer);
+        reject(error);
+      });
+      socket.on('data', chunk => {
+        buffer += chunk.toString('utf8');
+        if (!sentSecond) {
+          const sep = buffer.indexOf('\r\n\r\n');
+          if (sep === -1) return;
+          const head = buffer.slice(0, sep);
+          const lengthMatch = head.match(/content-length:\s*(\d+)/i);
+          assert.ok(lengthMatch, `Expected Content-Length in first response: ${head}`);
+          const expectedBodyLen = Number(lengthMatch[1]);
+          const rest = buffer.slice(sep + 4);
+          if (Buffer.byteLength(rest) < expectedBodyLen) return;
+          firstHead = head;
+          firstBody = JSON.parse(rest.slice(0, expectedBodyLen));
+          buffer = rest.slice(expectedBodyLen);
+          sentSecond = true;
+          socket.write(
+            `POST /verifier/${inactiveVerifier}/authorize HTTP/1.1\r\n` +
+            `Host: ${host}\r\n` +
+            `Content-Type: application/x-www-form-urlencoded\r\n` +
+            `Content-Length: 2\r\n` +
+            `Connection: close\r\n\r\n` +
+            `ab`,
+          );
+        }
+      });
+      socket.on('close', () => {
+        clearTimeout(timer);
+        const sep = buffer.indexOf('\r\n\r\n');
+        assert.notEqual(sep, -1, `Expected second HTTP response headers, got: ${JSON.stringify(buffer)}`);
+        const secondHead = buffer.slice(0, sep);
+        const secondBody = JSON.parse(buffer.slice(sep + 4));
+        resolve({ firstHead, firstBody, secondHead, secondBody });
+      });
+    });
+
+    assert.match(keepAliveResult.firstHead, /^HTTP\/1\.1 404 /);
+    assert.deepEqual(keepAliveResult.firstBody, { error: 'unknown_issuer' });
+    assert.match(keepAliveResult.secondHead, /^HTTP\/1\.1 404 /);
+    assert.deepEqual(keepAliveResult.secondBody, { error: 'unknown_verifier' });
+    assert.equal(downstreamCalls, 0);
+  } finally {
+    await new Promise<void>(done => httpServer.close(() => done()));
+  }
+});
