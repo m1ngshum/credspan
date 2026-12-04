@@ -1446,3 +1446,197 @@ test('issuer token boundary enforces active issuer, strict UTF-8 Content-Type/fo
     assert.equal(downstreamCalls, validCases.length);
   } finally { await listener.close(); }
 });
+
+test('issuer credential boundary enforces RFC 6750 Bearer syntax, DPoP rejection, and ordering before downstream handler', async () => {
+  const { request: httpRequest } = await import('node:http');
+  const express = (await import('express')).default;
+  const { installRequestBoundaries } = await import('../src/app.js');
+  const { installActiveIssuerGuard, validateCredentialRequest } = await import('../src/runtime.js');
+
+  const server = express();
+  server.disable('x-powered-by');
+  const activeIssuerId = 'active-issuer';
+  let downstreamCalls = 0;
+  let lastAuthorization: string | undefined;
+  let simulateCredoInvalidToken = false;
+
+  const listener = await new Promise<import('node:net').AddressInfo & { close: () => Promise<void> }>(resolve => {
+    const httpServer = server.listen(0, '127.0.0.1', () => {
+      const address = httpServer.address() as import('node:net').AddressInfo;
+      installRequestBoundaries(server, {
+        publicUrl: `http://127.0.0.1:${address.port}`,
+        hosted: false,
+        port: address.port,
+        apiKey: 'm'.repeat(32),
+      });
+      installActiveIssuerGuard(server, () => activeIssuerId);
+      server.post('/issuer/:issuerId/credential', validateCredentialRequest, (request, response) => {
+        downstreamCalls++;
+        lastAuthorization = request.headers.authorization;
+        if (simulateCredoInvalidToken) {
+          response.setHeader('WWW-Authenticate', 'Bearer error="invalid_token", error_description="Token is not valid"').status(403).end();
+          return;
+        }
+        response.status(200).json({ ok: true });
+      });
+      resolve({ ...address, close: () => new Promise(done => httpServer.close(() => done())) });
+    });
+  });
+
+  try {
+    const origin = `http://127.0.0.1:${listener.port}`;
+    const activePath = `/issuer/${activeIssuerId}/credential`;
+    const activeUrl = `${origin}${activePath}`;
+    const validBody = JSON.stringify({ credential_configuration_id: 'membership', proofs: { jwt: ['synthetic-proof'] } });
+    const assertPrivate = (headers: Headers | Record<string, string | string[] | undefined>) => {
+      if (headers instanceof Headers) {
+        assert.equal(headers.get('cache-control'), 'no-store');
+        assert.equal(headers.get('referrer-policy'), 'no-referrer');
+      } else {
+        assert.equal(headers['cache-control'], 'no-store');
+        assert.equal(headers['referrer-policy'], 'no-referrer');
+      }
+    };
+    const sendRaw = (path: string, headers: string[], body: string) =>
+      new Promise<{ status: number; headers: Record<string, string | string[] | undefined>; body: string }>((resolve, reject) => {
+        const req = httpRequest(`${origin}${path}`, {
+          method: 'POST',
+          headers: ['Host', new URL(origin).host, ...headers],
+        }, async res => {
+          const chunks: Buffer[] = [];
+          for await (const chunk of res) chunks.push(chunk);
+          resolve({ status: res.statusCode!, headers: res.headers, body: Buffer.concat(chunks).toString() });
+        });
+        req.on('error', reject);
+        req.end(body);
+      });
+
+    // Unknown/inactive issuer 404 precedes auth and DPoP checks.
+    const preAuthHeaderCases: Array<Record<string, string>> = [
+      { 'content-type': 'application/json', authorization: 'Basic synthetic-creds' },
+      { 'content-type': 'application/json', authorization: 'Bearer' },
+      { 'content-type': 'application/json', authorization: 'Bearer synthetic-token', dpop: 'synthetic-dpop' },
+    ];
+    for (const headers of preAuthHeaderCases) {
+      const unknownIssuer = await fetch(`${origin}/issuer/unknown-issuer/credential`, { method: 'POST', headers, body: validBody });
+      assert.equal(unknownIssuer.status, 404);
+      assertPrivate(unknownIssuer.headers);
+      assert.deepEqual(await unknownIssuer.json(), { error: 'unknown_issuer' });
+    }
+
+    // Body/shape/proof validation 400 precedes auth and DPoP checks.
+    for (const [body, expectedError] of [
+      ['{', 'invalid_credential_request'],
+      [JSON.stringify({ credential_configuration_id: 'other', proofs: { jwt: ['synthetic-proof'] } }), 'unknown_credential_configuration'],
+      [JSON.stringify({ credential_configuration_id: 'membership' }), 'invalid_proof'],
+    ] as const) {
+      for (const headers of preAuthHeaderCases) {
+        const rejected = await fetch(activeUrl, { method: 'POST', headers, body });
+        assert.equal(rejected.status, 400, `${expectedError}`);
+        assertPrivate(rejected.headers);
+        assert.deepEqual(await rejected.json(), { error: expectedError });
+      }
+    }
+
+    // Duplicate Authorization headers return 400 invalid_request.
+    const duplicateAuth = await sendRaw(
+      activePath,
+      ['Content-Type', 'application/json', 'Authorization', 'Bearer synthetic-a', 'Authorization', 'Bearer synthetic-b'],
+      validBody,
+    );
+    assert.equal(duplicateAuth.status, 400);
+    assertPrivate(duplicateAuth.headers);
+    assert.deepEqual(JSON.parse(duplicateAuth.body), { error: 'invalid_request' });
+
+    // Absent Authorization (including with DPoP) preserves 401 Bearer realm challenge with empty body.
+    const missingAuthHeaderCases: Array<Record<string, string>> = [
+      { 'content-type': 'application/json' },
+      { 'content-type': 'application/json', dpop: 'synthetic-dpop' },
+    ];
+    for (const headers of missingAuthHeaderCases) {
+      const missingAuth = await fetch(activeUrl, { method: 'POST', headers, body: validBody });
+      assert.equal(missingAuth.status, 401);
+      assert.equal(missingAuth.headers.get('www-authenticate'), 'Bearer realm="credspan-credential"');
+      assertPrivate(missingAuth.headers);
+      assert.equal(await missingAuth.text(), '');
+    }
+
+    // Present Authorization alongside DPoP returns 400 invalid_request.
+    for (const [label, headers] of [
+      ['Bearer + DPoP', { 'content-type': 'application/json', authorization: 'Bearer synthetic-token', dpop: 'synthetic-dpop' }],
+      ['Bearer + empty DPoP', { 'content-type': 'application/json', authorization: 'Bearer synthetic-token', dpop: '' }],
+      ['DPoP scheme + DPoP header', { 'content-type': 'application/json', authorization: 'DPoP synthetic-token', dpop: 'synthetic-dpop' }],
+      ['Basic + DPoP', { 'content-type': 'application/json', authorization: 'Basic synthetic-creds', dpop: 'synthetic-dpop' }],
+    ] as const) {
+      const rejected = await fetch(activeUrl, { method: 'POST', headers, body: validBody });
+      assert.equal(rejected.status, 400, label);
+      assertPrivate(rejected.headers);
+      assert.deepEqual(await rejected.json(), { error: 'invalid_request' }, label);
+    }
+
+    // Unsupported schemes and scheme-less Authorization return 401 Bearer realm without error or DPoP.
+    for (const authorization of ['Basic synthetic-creds', 'DPoP synthetic-token', 'synthetic-token', 'Bearer+extra synthetic-token']) {
+      const rejected = await fetch(activeUrl, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization },
+        body: validBody,
+      });
+      assert.equal(rejected.status, 401, authorization);
+      assert.equal(rejected.headers.get('www-authenticate'), 'Bearer realm="credspan-credential"', authorization);
+      assertPrivate(rejected.headers);
+      assert.equal(await rejected.text(), '');
+    }
+
+    // Malformed or empty Bearer values return 401 Bearer error="invalid_token" with empty body.
+    for (const authorization of [
+      'Bearer',
+      'bearer',
+      'Bearer   ',
+      'Bearer tok1 tok2',
+      'Bearer synthetic-token trailing-garbage',
+      'Bearer synthetic!token',
+      'Bearer synthetic=token',
+      'Bearer\tsynthetic-token',
+    ]) {
+      const rejected = await sendRaw(
+        activePath,
+        ['Content-Type', 'application/json', 'Authorization', authorization],
+        validBody,
+      );
+      assert.equal(rejected.status, 401, JSON.stringify(authorization));
+      assert.equal(rejected.headers['www-authenticate'], 'Bearer error="invalid_token"', JSON.stringify(authorization));
+      assertPrivate(rejected.headers);
+      assert.equal(rejected.body, '');
+    }
+    assert.equal(downstreamCalls, 0);
+
+    // Valid Bearer syntax normalizes scheme casing and spacing before downstream Credo handling.
+    for (const [authorization, expectedNormalized] of [
+      ['Bearer synthetic-token', 'Bearer synthetic-token'],
+      ['bearer   synthetic.token_1~2+3/4==', 'Bearer synthetic.token_1~2+3/4=='],
+      ['bEaReR  abc=', 'Bearer abc='],
+    ] as const) {
+      const accepted = await fetch(activeUrl, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization },
+        body: validBody,
+      });
+      assert.equal(accepted.status, 200, authorization);
+      assertPrivate(accepted.headers);
+      assert.deepEqual(await accepted.json(), { ok: true });
+      assert.equal(lastAuthorization, expectedNormalized);
+    }
+
+    // Credo 403 invalid_token response continues to be mapped to 401.
+    simulateCredoInvalidToken = true;
+    const mapped = await fetch(activeUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer synthetic-token' },
+      body: validBody,
+    });
+    assert.equal(mapped.status, 401);
+    assert.equal(mapped.headers.get('www-authenticate'), 'Bearer error="invalid_token", error_description="Token is not valid"');
+    assertPrivate(mapped.headers);
+    assert.equal(downstreamCalls, 4);
+  } finally { await listener.close(); }
+});
