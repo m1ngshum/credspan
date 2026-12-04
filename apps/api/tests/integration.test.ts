@@ -724,11 +724,27 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
         assert.equal(response.status, 503);
         assertPrivateHeaders(response);
         assert.deepEqual(await response.json(), { error: 'deployment_fenced' });
+        for (const fencedDiscoveryPath of [
+          `/.well-known/openid-credential-issuer${issuerPath}`,
+          `/.WELL-KNOWN/openid-credential-issuer${issuerPath}/`,
+          `/.well-known/oauth-authorization-server${issuerPath}`,
+          `${issuerPath}/.well-known/openid-credential-issuer`,
+          `${issuerPath}/.well-known/oauth-authorization-server`,
+          `${issuerPath}/jwks`,
+        ]) {
+          const fencedDiscovery = await fetch(origin + fencedDiscoveryPath);
+          assert.equal(fencedDiscovery.status, 503, fencedDiscoveryPath);
+          assert.equal(fencedDiscovery.headers.get('cache-control'), 'no-store', fencedDiscoveryPath);
+          assert.deepEqual(await fencedDiscovery.json(), { error: 'deployment_fenced' }, fencedDiscoveryPath);
+        }
         const fencedStatus = await fetch(origin + new URL(application!.runtime.policy.uri).pathname);
         assert.equal(fencedStatus.status, 503);
         assert.equal(fencedStatus.headers.get('cache-control'), 'no-store');
         assert.deepEqual(await fencedStatus.json(), { error: 'deployment_fenced' });
       } finally { await setFence('active'); }
+      const unfencedDiscovery = await fetch(`${origin}/.well-known/openid-credential-issuer${issuerPath}`);
+      assert.equal(unfencedDiscovery.status, 200);
+      assert.equal(unfencedDiscovery.headers.get('cache-control'), null);
     });
     await t.test('malformed boundaries create no arbitrary claims; encrypted PEX cannot reach sentinel', async () => {
       const flow = await create();

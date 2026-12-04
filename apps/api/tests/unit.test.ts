@@ -781,6 +781,100 @@ test('active issuer guard restricts canonical discovery routes and issuer aliase
   } finally { await listener.close(); }
 });
 
+test('pre-handler deployment fence sets Cache-Control: no-store on discovery 503s without altering 200 or 404 discovery caching', async () => {
+  const express = (await import('express')).default;
+  const { installRequestBoundaries } = await import('../src/app.js');
+  const { installActiveIssuerGuard } = await import('../src/runtime.js');
+  const server = express();
+  server.disable('x-powered-by');
+  let fenced = false;
+  let fenceInHandler = false;
+  let activeIssuerId = 'active-issuer';
+  let downstreamCalls = 0;
+
+  const listener = await new Promise<import('node:net').AddressInfo & { close: () => Promise<void> }>(resolve => {
+    const httpServer = server.listen(0, '127.0.0.1', () => {
+      const address = httpServer.address() as import('node:net').AddressInfo;
+      installRequestBoundaries(server, {
+        publicUrl: `http://127.0.0.1:${address.port}`,
+        hosted: false,
+        port: address.port,
+        apiKey: 'm'.repeat(32),
+      }, () => { if (fenced) throw Error('fenced'); });
+      installActiveIssuerGuard(server, () => activeIssuerId);
+      for (const path of [
+        '/.well-known/openid-credential-issuer/issuer/:issuerId',
+        '/.well-known/oauth-authorization-server/issuer/:issuerId',
+        '/issuer/:issuerId/.well-known/openid-credential-issuer',
+        '/issuer/:issuerId/.well-known/oauth-authorization-server',
+        '/issuer/:issuerId/jwks',
+      ]) {
+        server.get(path, (request, response) => {
+          downstreamCalls++;
+          if (fenceInHandler) fenced = true;
+          response.status(200).json({ issuerId: request.params.issuerId });
+        });
+      }
+      resolve({ ...address, close: () => new Promise(done => httpServer.close(() => done())) });
+    });
+  });
+
+  try {
+    const origin = `http://127.0.0.1:${listener.port}`;
+    const discoveryPaths = [
+      `/.well-known/openid-credential-issuer/issuer/${activeIssuerId}`,
+      `/.WELL-KNOWN/openid-credential-issuer/ISSUER/${activeIssuerId}/`,
+      `/.well-known/oauth-authorization-server/issuer/${activeIssuerId}`,
+      `/.WELL-KNOWN/oauth-authorization-server/ISSUER/${activeIssuerId}/`,
+      `/issuer/${activeIssuerId}/.well-known/openid-credential-issuer`,
+      `/issuer/${activeIssuerId}/.WELL-KNOWN/openid-credential-issuer/`,
+      `/issuer/${activeIssuerId}/.well-known/oauth-authorization-server`,
+      `/issuer/${activeIssuerId}/.WELL-KNOWN/oauth-authorization-server/`,
+      `/issuer/${activeIssuerId}/jwks`,
+    ];
+    const extraFencedPaths = [
+      '/.well-known/openid-credential-issuer/issuer',
+      '/.well-known/openid-credential-issuer/issuer/unknown-issuer',
+      '/.well-known/oauth-authorization-server/issuer/unknown-issuer',
+    ];
+
+    fenced = true;
+    try {
+      for (const path of [...discoveryPaths, ...extraFencedPaths]) {
+        const fencedResponse = await fetch(`${origin}${path}`);
+        assert.equal(fencedResponse.status, 503, path);
+        assert.equal(fencedResponse.headers.get('cache-control'), 'no-store', path);
+        assert.deepEqual(await fencedResponse.json(), { error: 'deployment_fenced' }, path);
+      }
+      assert.equal(downstreamCalls, 0);
+    } finally { fenced = false; }
+
+    // Post-handler response.end fence matches the pre-handler 503 + Cache-Control: no-store contract.
+    fenceInHandler = true;
+    try {
+      const midHandlerFenced = await fetch(`${origin}/.well-known/openid-credential-issuer/issuer/${activeIssuerId}`);
+      assert.equal(midHandlerFenced.status, 503);
+      assert.equal(midHandlerFenced.headers.get('cache-control'), 'no-store');
+      assert.deepEqual(await midHandlerFenced.json(), { error: 'deployment_fenced' });
+    } finally {
+      fenceInHandler = false;
+      fenced = false;
+    }
+
+    // Unfenced 404 unknown_issuer retains Cache-Control: no-store and 200 discovery caching stays unchanged.
+    const unknownResponse = await fetch(`${origin}/.well-known/openid-credential-issuer/issuer/unknown-issuer`);
+    assert.equal(unknownResponse.status, 404);
+    assert.equal(unknownResponse.headers.get('cache-control'), 'no-store');
+    assert.deepEqual(await unknownResponse.json(), { error: 'unknown_issuer' });
+
+    for (const path of discoveryPaths) {
+      const ok = await fetch(`${origin}${path}`);
+      assert.equal(ok.status, 200, path);
+      assert.equal(ok.headers.get('cache-control'), null, path);
+    }
+  } finally { await listener.close(); }
+});
+
 test('roundtrip status reads return 200 for active-verifier sessions and 404 for unknown or inactive-verifier sessions', async () => {
   const { randomUUID } = await import('node:crypto');
   const express = (await import('express')).default;
