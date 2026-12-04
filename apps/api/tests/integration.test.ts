@@ -774,6 +774,15 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
           assert.equal(response.status, 404);
           assert.deepEqual(await response.json(), { error: 'unsupported_issuer_endpoint' });
         }
+        for (const [headers, body] of [
+          [{ 'content-type': 'application/json' }, '{'],
+          [{ 'content-type': 'application/json; charset=utf-16' }, '{}'],
+          [{ 'content-type': 'application/x-www-form-urlencoded; charset=utf-16' }, 'a=%ZZ'],
+        ] as const) {
+          const malformedDisabled = await fetch(`${origin}${issuerPath}/${path}`, { method: 'POST', headers, body, redirect: 'manual' });
+          assert.equal(malformedDisabled.status, 404, `active disabled POST ${path}`);
+          assert.deepEqual(await malformedDisabled.json(), { error: 'unsupported_issuer_endpoint' });
+        }
       }
       const wrongCode = await token(issuer, 'wrong-code');
       assert.equal(wrongCode.status, 400);
@@ -799,6 +808,18 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
       assert.equal((await fetch(`${origin}/api/issuance-sessions/${alternateOffer.issuanceSession.id}`, { headers: management })).status, 404);
       assert.equal((await token(`${configEnv.PUBLIC_URL}/issuer/${alternate.issuerId}`, code)).status, 404, 'An existing but inactive issuer cannot redeem the active issuer grant');
       for (const candidateIssuerId of [alternate.issuerId, randomUUID()]) {
+        for (const disabledPath of ['authorize', 'par', 'challenge', 'client-attestation-challenge', 'deferred-credential', 'redirect']) {
+          for (const [headers, body] of [
+            [{ 'content-type': 'application/json' }, '{'],
+            [{ 'content-type': 'application/json; charset=utf-16' }, '{}'],
+            [{ 'content-type': 'application/x-www-form-urlencoded; charset=utf-16' }, 'a=%ZZ'],
+          ] as const) {
+            const rejected = await fetch(`${origin}/issuer/${candidateIssuerId}/${disabledPath}`, { method: 'POST', headers, body, redirect: 'manual' });
+            assert.equal(rejected.status, 404, `${candidateIssuerId}/${disabledPath}`);
+            assert.equal(rejected.headers.get('cache-control'), 'no-store');
+            assert.deepEqual(await rejected.json(), { error: 'unknown_issuer' });
+          }
+        }
         for (const discoveryPath of [
           `/.well-known/openid-credential-issuer/issuer/${candidateIssuerId}`,
           `/.WELL-KNOWN/openid-credential-issuer/ISSUER/${candidateIssuerId}/`,
@@ -815,6 +836,18 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
           assert.equal(response.headers.get('cache-control'), 'no-store', discoveryPath);
         }
       }
+      const getWithBody = (path: string, contentType: string, body: string) => new Promise<{ status: number; headers: Record<string, string | string[] | undefined>; text: string }>((resolve, reject) => {
+        const req = httpRequest(`${origin}${path}`, {
+          method: 'GET',
+          headers: ['Host', new URL(origin).host, 'Content-Type', contentType, 'Content-Length', String(Buffer.byteLength(body))],
+        }, async res => {
+          const chunks: Buffer[] = [];
+          for await (const chunk of res) chunks.push(chunk);
+          resolve({ status: res.statusCode!, headers: res.headers, text: Buffer.concat(chunks).toString('utf8') });
+        });
+        req.on('error', reject);
+        req.end(body);
+      });
       for (const activeDiscoveryPath of [
         `/.well-known/openid-credential-issuer${issuerPath}`,
         `/.WELL-KNOWN/openid-credential-issuer${issuerPath}/`,
@@ -829,6 +862,31 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
         assert.equal(response.status, 200, activeDiscoveryPath);
         assert.equal(response.headers.get('cache-control'), null, activeDiscoveryPath);
         await response.json();
+        for (const [contentType, body] of [
+          ['application/json', '{'],
+          ['application/json; charset=utf-16', '{}'],
+          ['application/x-www-form-urlencoded; charset=utf-16', 'a=%ZZ'],
+        ] as const) {
+          const withUnexpectedBody = await getWithBody(activeDiscoveryPath, contentType, body);
+          assert.equal(withUnexpectedBody.status, 200, `${activeDiscoveryPath} ${contentType}`);
+          assert.equal(withUnexpectedBody.headers['cache-control'], undefined, activeDiscoveryPath);
+        }
+      }
+      for (const [contentType, body] of [
+        ['application/json', '{'],
+        ['application/json; charset=utf-16', '{}'],
+        ['application/x-www-form-urlencoded; charset=utf-16', 'a=%ZZ'],
+      ] as const) {
+        const jwksWithBody = await getWithBody(`${issuerPath}/jwks`, contentType, body);
+        assert.equal(jwksWithBody.status, 200, `jwks ${contentType}`);
+        assert.equal(jwksWithBody.headers['cache-control'], undefined);
+        const statusWithBody = await getWithBody(`/status-lists/${application!.runtime.identity.cohortId}`, contentType, body);
+        assert.equal(statusWithBody.status, 200, `status-list ${contentType}`);
+        assert.equal(statusWithBody.headers['cache-control'], 'no-store');
+        const unknownStatusWithBody = await getWithBody('/status-lists/unknown-cohort', contentType, body);
+        assert.equal(unknownStatusWithBody.status, 404, `unknown status-list ${contentType}`);
+        assert.equal(unknownStatusWithBody.headers['cache-control'], 'no-store');
+        assert.deepEqual(JSON.parse(unknownStatusWithBody.text), { error: 'unknown_cohort' });
       }
       const foreignGrant = alternateOffer.issuanceSession.credentialOfferPayload.grants?.['urn:ietf:params:oauth:grant-type:pre-authorized_code']; assert.ok(foreignGrant);
       const foreignResponse = await token(issuer, foreignGrant['pre-authorized_code']);
