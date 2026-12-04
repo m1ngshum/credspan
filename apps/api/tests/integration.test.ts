@@ -424,6 +424,103 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
       assert.equal((await statusAfterValid.json()).credentialAttempted, true);
     });
 
+    await t.test('token and credential endpoints reject query parameters without consuming the grant or attempt', async () => {
+      const issuedResponse = await post('/api/issuance-sessions', { name: 'Synthetic Member', memberId: 'query-boundary-member' });
+      assert.equal(issuedResponse.status, 201);
+      const issued = await issuedResponse.json() as { id: string; offer: string };
+      const offerUri = new URL(issued.offer).searchParams.get('credential_offer_uri')!;
+      const offerResponse = await fetch(offerUri.replace(configEnv.PUBLIC_URL, origin));
+      assert.equal(offerResponse.status, 200);
+      const offer = await offerResponse.json();
+      const issuer = new URL(offer.credential_issuer);
+      const code = offer.grants[PREAUTHORIZED]['pre-authorized_code'] as string;
+      const tokenForm = new URLSearchParams({ grant_type: PREAUTHORIZED, 'pre-authorized_code': code });
+
+      for (const [alias, query] of [
+        ['token', '?'],
+        ['token', '?&'],
+        ['token', '?foo=bar'],
+        ['token', `?pre-authorized_code=${encodeURIComponent(code)}`],
+        ['token', '?access_token=synthetic-token'],
+        ['TOKEN/', `?pre-authorized_code=${encodeURIComponent(code)}`],
+      ] as const) {
+        const rejectedToken = await fetch(`${origin}${issuer.pathname}/${alias}${query}`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/x-www-form-urlencoded' },
+          body: tokenForm,
+        });
+        assert.equal(rejectedToken.status, 400, `${alias}${query}`);
+        assertPrivateHeaders(rejectedToken);
+        assert.deepEqual(await rejectedToken.json(), { error: 'invalid_request' }, `${alias}${query}`);
+      }
+
+      const statusBeforeToken = await fetch(`${origin}/api/issuance-sessions/${issued.id}`, { headers: management });
+      assert.equal(statusBeforeToken.status, 200);
+      const beforeTokenJson = await statusBeforeToken.json() as { tokenConsumed: boolean; credentialAttempted: boolean };
+      assert.equal(beforeTokenJson.tokenConsumed, false);
+      assert.equal(beforeTokenJson.credentialAttempted, false);
+
+      const tokenResponse = await fetch(`${origin}${issuer.pathname}/token`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: tokenForm,
+      });
+      assert.equal(tokenResponse.status, 200);
+      assertPrivateHeaders(tokenResponse);
+      const { access_token } = await tokenResponse.json() as { access_token: string };
+
+      const nonceResponse = await fetch(`${origin}${issuer.pathname}/nonce`, { method: 'POST' });
+      assert.equal(nonceResponse.status, 200);
+      const { c_nonce } = await nonceResponse.json() as { c_nonce: string };
+      const { publicKey, privateKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+      const jwk = publicKey.export({ format: 'jwk' });
+      const proof = await new SignJWT({ nonce: c_nonce })
+        .setProtectedHeader({ alg: 'ES256', typ: 'openid4vci-proof+jwt', jwk })
+        .setAudience(issuer.href)
+        .setIssuedAt()
+        .sign(privateKey);
+      const credentialBody = { credential_configuration_id: 'membership', proofs: { jwt: [proof] } };
+
+      const credentialQueryHeaderCases: Array<Record<string, string>> = [
+        { 'content-type': 'application/json', authorization: `Bearer ${access_token}` },
+        { 'content-type': 'application/json' },
+      ];
+      for (const [alias, query] of [
+        ['credential', '?'],
+        ['credential', '?&'],
+        ['credential', '?foo=bar'],
+        ['credential', `?access_token=${encodeURIComponent(access_token)}`],
+        ['credential', `?pre-authorized_code=${encodeURIComponent(code)}`],
+        ['CREDENTIAL/', `?access_token=${encodeURIComponent(access_token)}`],
+      ] as const) {
+        for (const headers of credentialQueryHeaderCases) {
+          const rejectedCredential = await post(`${issuer.pathname}/${alias}${query}`, credentialBody, headers);
+          assert.equal(rejectedCredential.status, 400, `${alias}${query}`);
+          assert.equal(rejectedCredential.headers.get('www-authenticate'), null, `${alias}${query}`);
+          assertPrivateHeaders(rejectedCredential);
+          assert.deepEqual(await rejectedCredential.json(), { error: 'invalid_request' }, `${alias}${query}`);
+        }
+      }
+
+      const statusBeforeCredential = await fetch(`${origin}/api/issuance-sessions/${issued.id}`, { headers: management });
+      assert.equal(statusBeforeCredential.status, 200);
+      const beforeCredentialJson = await statusBeforeCredential.json() as { tokenConsumed: boolean; credentialAttempted: boolean };
+      assert.equal(beforeCredentialJson.tokenConsumed, true);
+      assert.equal(beforeCredentialJson.credentialAttempted, false);
+
+      const redeemed = await post(`${issuer.pathname}/credential`, credentialBody, {
+        'content-type': 'application/json',
+        authorization: `Bearer ${access_token}`,
+      });
+      assert.equal(redeemed.status, 200);
+      assertPrivateHeaders(redeemed);
+      assert.equal((await redeemed.json()).credentials.length, 1);
+
+      const statusAfterCredential = await fetch(`${origin}/api/issuance-sessions/${issued.id}`, { headers: management });
+      assert.equal(statusAfterCredential.status, 200);
+      assert.equal((await statusAfterCredential.json()).credentialAttempted, true);
+    });
+
     await t.test('token endpoint reports unsupported grants with their standard parameters', async () => {
       const issuerPath = `/issuer/${application!.runtime.identity.issuerId}`;
       const metadata = await (await fetch(`${origin}/.well-known/oauth-authorization-server${issuerPath}`)).json();

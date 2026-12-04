@@ -8,7 +8,7 @@ import { AskarModule } from '@credo-ts/askar';
 import { NativeAskar } from '@openwallet-foundation/askar-nodejs';
 import { OpenId4VcModule, OpenId4VcIssuerService, OpenId4VpVerifierService, OpenId4VcVerificationSessionState, type OpenId4VcVerificationTypes } from '@credo-ts/openid4vc';
 import { Oauth2ServerErrorResponseError } from '@openid4vc/oauth2';
-import type { Express, RequestHandler, Response as ExpressResponse } from 'express';
+import type { Express, Request as ExpressRequest, RequestHandler, Response as ExpressResponse } from 'express';
 import { createVerificationPolicy, credentialRecordId, MEMBERSHIP_HOLDER_ALGORITHM, validateMembershipPresentationHeaders, validateStatusToken, type VerificationPolicy } from './verification.js';
 import { createFence, assertMaintenanceLock } from './control.js';
 import type { Config } from './config.js';
@@ -109,10 +109,17 @@ export function installPreauthorizedMetadata(service: OpenId4VcIssuerService) {
   };
 }
 
-/** Validate the OpenID4VCI token request Content-Type, UTF-8 form body, and pre-authorized parameters before grant lookup. */
+function rejectUnexpectedQueryParameters(request: ExpressRequest, response: ExpressResponse): boolean {
+  if (!request.url.includes('?') && Object.keys(request.query).length === 0) return false;
+  response.status(400).json({ error: 'invalid_request' });
+  return true;
+}
+
+/** Validate the OpenID4VCI token request query boundary, Content-Type, UTF-8 form body, and pre-authorized parameters before grant lookup. */
 export const validateTokenRequest: RequestHandler = (request, response, next) => {
   response.setHeader('Cache-Control', 'no-store');
   response.setHeader('Referrer-Policy', 'no-referrer');
+  if (rejectUnexpectedQueryParameters(request, response)) return;
   const reject = (error: 'invalid_request' | 'unsupported_grant_type' = 'invalid_request') => {
     response.status(400).json({ error });
   };
@@ -171,13 +178,10 @@ export const validateTokenRequest: RequestHandler = (request, response, next) =>
 export const validateNonceRequest: RequestHandler = (request, response, next) => {
   response.setHeader('Cache-Control', 'no-store');
   response.setHeader('Referrer-Policy', 'no-referrer');
+  if (rejectUnexpectedQueryParameters(request, response)) return;
   const reject = () => {
     response.status(400).json({ error: 'invalid_request' });
   };
-  if (request.url.includes('?') || Object.keys(request.query).length > 0) {
-    reject();
-    return;
-  }
   const contentTypes = request.headersDistinct['content-type'];
   if (contentTypes && (contentTypes.length !== 1 || !isValidUtf8ContentType(contentTypes[0]))) {
     reject();
@@ -199,6 +203,7 @@ export const validateNonceRequest: RequestHandler = (request, response, next) =>
 export const validateCredentialRequest: RequestHandler = (request, response, next) => {
   response.setHeader('Cache-Control', 'no-store');
   response.setHeader('Referrer-Policy', 'no-referrer');
+  if (rejectUnexpectedQueryParameters(request, response)) return;
   const reject = () => {
     response.status(400).json({ error: 'invalid_credential_request' });
   };
