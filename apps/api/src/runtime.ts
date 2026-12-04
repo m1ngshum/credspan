@@ -216,8 +216,21 @@ export const validateCredentialRequest: RequestHandler = (request, response, nex
     response.set('WWW-Authenticate', 'Bearer realm="credspan-credential"').status(401).end();
     return;
   }
+  if (request.headers.dpop !== undefined) {
+    response.status(400).json({ error: 'invalid_request' });
+    return;
+  }
+  if (!/^Bearer(?:\s|$)/i.test(authorization)) {
+    response.set('WWW-Authenticate', 'Bearer realm="credspan-credential"').status(401).end();
+    return;
+  }
+  const bearer = authorization.match(/^Bearer +([A-Za-z0-9._~+/-]+=*)$/i);
+  if (!bearer) {
+    response.set('WWW-Authenticate', 'Bearer error="invalid_token"').status(401).end();
+    return;
+  }
   // RFC 6750 §2.1 permits multiple spaces. OAuth2 0.6.0 splits on a single space.
-  request.headers.authorization = authorization.replace(/^Bearer {2,}([A-Za-z0-9._~+/-]+=*)$/i, 'Bearer $1');
+  request.headers.authorization = `Bearer ${bearer[1]}`;
   const status = response.status.bind(response);
   response.status = code => {
     // Credo 0.7.5 sets the challenge before sending 403. RFC 6750 §3.1 uses 401 for invalid tokens.

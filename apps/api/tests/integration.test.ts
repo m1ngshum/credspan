@@ -320,6 +320,110 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
       }
     });
 
+    await t.test('credential endpoint rejects trailing Bearer tokens, DPoP headers, and unsupported schemes without consuming the attempt', async () => {
+      const issuedResponse = await post('/api/issuance-sessions', { name: 'Synthetic Member', memberId: 'bearer-boundary-member' });
+      assert.equal(issuedResponse.status, 201);
+      const issued = await issuedResponse.json() as { id: string; offer: string };
+      const offerUri = new URL(issued.offer).searchParams.get('credential_offer_uri')!;
+      const offerResponse = await fetch(offerUri.replace(configEnv.PUBLIC_URL, origin));
+      assert.equal(offerResponse.status, 200);
+      const offer = await offerResponse.json();
+      const issuer = new URL(offer.credential_issuer);
+      const tokenResponse = await fetch(`${origin}${issuer.pathname}/token`, {
+        method: 'POST',
+        body: new URLSearchParams({
+          grant_type: PREAUTHORIZED,
+          'pre-authorized_code': offer.grants[PREAUTHORIZED]['pre-authorized_code'],
+        }),
+      });
+      assert.equal(tokenResponse.status, 200);
+      const { access_token } = await tokenResponse.json() as { access_token: string };
+      const nonceResponse = await fetch(`${origin}${issuer.pathname}/nonce`, { method: 'POST' });
+      assert.equal(nonceResponse.status, 200);
+      const { c_nonce } = await nonceResponse.json() as { c_nonce: string };
+      const { publicKey, privateKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+      const jwk = publicKey.export({ format: 'jwk' });
+      const proof = await new SignJWT({ nonce: c_nonce })
+        .setProtectedHeader({ alg: 'ES256', typ: 'openid4vci-proof+jwt', jwk })
+        .setAudience(issuer.href)
+        .setIssuedAt()
+        .sign(privateKey);
+      const path = `${issuer.pathname}/credential`;
+      const body = { credential_configuration_id: 'membership', proofs: { jwt: [proof] } };
+
+      const trailingToken = await post(path, body, {
+        'content-type': 'application/json',
+        authorization: `Bearer ${access_token} extra`,
+      });
+      assert.equal(trailingToken.status, 401);
+      assert.equal(trailingToken.headers.get('www-authenticate'), 'Bearer error="invalid_token"');
+      assertPrivateHeaders(trailingToken);
+      assert.equal(await trailingToken.text(), '');
+
+      const bearerWithDpop = await post(path, body, {
+        'content-type': 'application/json',
+        authorization: `Bearer ${access_token}`,
+        dpop: 'synthetic-dpop',
+      });
+      assert.equal(bearerWithDpop.status, 400);
+      assertPrivateHeaders(bearerWithDpop);
+      assert.deepEqual(await bearerWithDpop.json(), { error: 'invalid_request' });
+
+      for (const authorization of ['Basic synthetic-creds', `DPoP ${access_token}`, 'synthetic-token']) {
+        const unsupportedScheme = await post(path, body, {
+          'content-type': 'application/json',
+          authorization,
+        });
+        assert.equal(unsupportedScheme.status, 401, authorization);
+        assert.equal(unsupportedScheme.headers.get('www-authenticate'), 'Bearer realm="credspan-credential"', authorization);
+        assertPrivateHeaders(unsupportedScheme);
+        assert.equal(await unsupportedScheme.text(), '');
+      }
+
+      for (const emptyBearer of ['Bearer', 'Bearer   ']) {
+        const payload = JSON.stringify(body);
+        const url = new URL(path, origin);
+        const emptyResponse = await new Promise<{ status: number; headers: Record<string, string | string[] | undefined>; body: string }>((resolve, reject) => {
+          const req = httpRequest(url, {
+            method: 'POST',
+            headers: [
+              'Host', url.host,
+              'Content-Type', 'application/json',
+              'Content-Length', String(Buffer.byteLength(payload)),
+              'Authorization', emptyBearer,
+            ],
+          }, async res => {
+            const chunks: Buffer[] = [];
+            for await (const chunk of res) chunks.push(chunk);
+            resolve({ status: res.statusCode!, headers: res.headers, body: Buffer.concat(chunks).toString() });
+          });
+          req.on('error', reject);
+          req.end(payload);
+        });
+        assert.equal(emptyResponse.status, 401, JSON.stringify(emptyBearer));
+        assert.equal(emptyResponse.headers['www-authenticate'], 'Bearer error="invalid_token"', JSON.stringify(emptyBearer));
+        assert.equal(emptyResponse.headers['cache-control'], 'no-store');
+        assert.equal(emptyResponse.headers['referrer-policy'], 'no-referrer');
+        assert.equal(emptyResponse.body, '');
+      }
+
+      const statusBeforeValid = await fetch(`${origin}/api/issuance-sessions/${issued.id}`, { headers: management });
+      assert.equal(statusBeforeValid.status, 200);
+      assert.equal((await statusBeforeValid.json()).credentialAttempted, false);
+
+      const redeemed = await post(path, body, {
+        'content-type': 'application/json',
+        authorization: `Bearer ${access_token}`,
+      });
+      assert.equal(redeemed.status, 200);
+      assertPrivateHeaders(redeemed);
+      assert.equal((await redeemed.json()).credentials.length, 1);
+
+      const statusAfterValid = await fetch(`${origin}/api/issuance-sessions/${issued.id}`, { headers: management });
+      assert.equal(statusAfterValid.status, 200);
+      assert.equal((await statusAfterValid.json()).credentialAttempted, true);
+    });
+
     await t.test('token endpoint reports unsupported grants with their standard parameters', async () => {
       const issuerPath = `/issuer/${application!.runtime.identity.issuerId}`;
       const metadata = await (await fetch(`${origin}/.well-known/oauth-authorization-server${issuerPath}`)).json();
