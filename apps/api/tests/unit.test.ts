@@ -422,13 +422,15 @@ test('issuer credential boundary enforces active issuer before Content-Type, UTF
       ['duplicate JSON keys', { 'content-type': 'application/json' }, duplicateJson],
     ];
 
-    // Pre-init and unknown/inactive issuers (including case/trailing-slash aliases) return 404 unknown_issuer.
+    // Pre-init and unknown/inactive issuers (including case/trailing-slash aliases) return 404 unknown_issuer even with query parameters.
     for (const alias of ['credential', 'CREDENTIAL', 'credential/', 'CrEdEnTiAl/']) {
-      for (const [label, headers, body] of invalidRequests) {
-        const preInit = await fetch(`${origin}/issuer/active-issuer/${alias}`, { method: 'POST', headers, body });
-        assert.equal(preInit.status, 404, `pre-init ${alias} ${label}`);
-        assertPrivate(preInit.headers);
-        assert.deepEqual(await preInit.json(), { error: 'unknown_issuer' });
+      for (const query of ['', '?foo=bar', '?access_token=synthetic-token']) {
+        for (const [label, headers, body] of invalidRequests) {
+          const preInit = await fetch(`${origin}/issuer/active-issuer/${alias}${query}`, { method: 'POST', headers, body });
+          assert.equal(preInit.status, 404, `pre-init ${alias}${query} ${label}`);
+          assertPrivate(preInit.headers);
+          assert.deepEqual(await preInit.json(), { error: 'unknown_issuer' });
+        }
       }
       const preInitMultiCt = await sendRaw(
         `/issuer/active-issuer/${alias}`,
@@ -443,11 +445,13 @@ test('issuer credential boundary enforces active issuer before Content-Type, UTF
     activeIssuerId = 'active-issuer';
     for (const alias of ['credential', 'CREDENTIAL', 'credential/', 'CrEdEnTiAl/']) {
       const inactiveIssuer = randomUUID();
-      for (const [label, headers, body] of invalidRequests) {
-        const inactive = await fetch(`${origin}/issuer/${inactiveIssuer}/${alias}`, { method: 'POST', headers, body });
-        assert.equal(inactive.status, 404, `inactive ${alias} ${label}`);
-        assertPrivate(inactive.headers);
-        assert.deepEqual(await inactive.json(), { error: 'unknown_issuer' });
+      for (const query of ['', '?foo=bar', '?access_token=synthetic-token']) {
+        for (const [label, headers, body] of invalidRequests) {
+          const inactive = await fetch(`${origin}/issuer/${inactiveIssuer}/${alias}${query}`, { method: 'POST', headers, body });
+          assert.equal(inactive.status, 404, `inactive ${alias}${query} ${label}`);
+          assertPrivate(inactive.headers);
+          assert.deepEqual(await inactive.json(), { error: 'unknown_issuer' });
+        }
       }
       const inactiveMultiCt = await sendRaw(
         `/issuer/${inactiveIssuer}/${alias}`,
@@ -1218,7 +1222,19 @@ test('issuer token boundary enforces active issuer, strict UTF-8 Content-Type/fo
       req.end(body);
     });
 
-    // Pre-init and unknown/inactive issuers (including case and trailing-slash aliases) return 404 unknown_issuer even on malformed envelopes or JSON payloads.
+    // Pre-init and unknown/inactive issuers (including case and trailing-slash aliases) return 404 unknown_issuer even with query parameters, malformed envelopes, or JSON payloads.
+    for (const alias of ['token', 'TOKEN', 'token/', 'ToKeN/']) {
+      for (const query of ['', '?foo=bar', '?pre-authorized_code=synthetic-code-123']) {
+        const preInitValid = await fetch(`${origin}/issuer/active-issuer/${alias}${query}`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/x-www-form-urlencoded' },
+          body: validForm,
+        });
+        assert.equal(preInitValid.status, 404, `pre-init ${alias}${query}`);
+        assertPrivate(preInitValid.headers);
+        assert.deepEqual(await preInitValid.json(), { error: 'unknown_issuer' });
+      }
+    }
     for (const [path, headers, body] of [
       ['/issuer/active-issuer/token', { 'content-type': 'application/x-www-form-urlencoded' }, 'garbage'],
       ['/issuer/active-issuer/TOKEN/', { 'content-type': 'application/x-www-form-urlencoded; charset=utf-16' }, validForm],
@@ -1244,12 +1260,23 @@ test('issuer token boundary enforces active issuer, strict UTF-8 Content-Type/fo
 
     activeIssuerId = 'active-issuer';
     for (const alias of ['token', 'TOKEN', 'token/', 'ToKeN/']) {
+      const inactiveIssuer = randomUUID();
+      for (const query of ['', '?foo=bar', '?pre-authorized_code=synthetic-code-123']) {
+        const inactiveValid = await fetch(`${origin}/issuer/${inactiveIssuer}/${alias}${query}`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/x-www-form-urlencoded' },
+          body: validForm,
+        });
+        assert.equal(inactiveValid.status, 404, `inactive ${alias}${query}`);
+        assertPrivate(inactiveValid.headers);
+        assert.deepEqual(await inactiveValid.json(), { error: 'unknown_issuer' });
+      }
       for (const [headers, body] of [
         [{ 'content-type': 'application/x-www-form-urlencoded; charset=utf-16' }, 'grant_type=%ZZ'],
         [{ 'content-type': 'application/json' }, '{'],
         [{ 'content-type': 'application/json; charset=utf-16' }, '{}'],
       ] as const) {
-        const inactive = await fetch(`${origin}/issuer/${randomUUID()}/${alias}`, {
+        const inactive = await fetch(`${origin}/issuer/${inactiveIssuer}/${alias}`, {
           method: 'POST',
           headers,
           body,
@@ -1264,7 +1291,29 @@ test('issuer token boundary enforces active issuer, strict UTF-8 Content-Type/fo
     const activePath = `/issuer/${activeIssuerId}/token`;
     const activeUrl = `${origin}${activePath}`;
 
-    // Preserve 400 invalid_request for JSON (malformed, bad charset, and valid) and 413 invalid_body over 32 KiB.
+    // Reject any query string on the active issuer (including case/trailing-slash aliases) before form parsing or grant lookup.
+    for (const alias of ['token', 'TOKEN', 'token/', 'ToKeN/']) {
+      for (const query of ['?', '?&', '?foo=bar', '?pre-authorized_code=synthetic-code-123', '?access_token=synthetic-token']) {
+        for (const [label, headers, body] of [
+          ['valid form', { 'content-type': 'application/x-www-form-urlencoded' }, validForm],
+          ['malformed form', { 'content-type': 'application/x-www-form-urlencoded' }, 'grant_type=%ZZ'],
+          ['unsupported grant', { 'content-type': 'application/x-www-form-urlencoded' }, 'grant_type=refresh_token'],
+          ['malformed json', { 'content-type': 'application/json' }, '{'],
+          ['missing content-type', {}, ''],
+        ] as const) {
+          const rejectedQuery = await fetch(`${origin}/issuer/${activeIssuerId}/${alias}${query}`, {
+            method: 'POST',
+            headers,
+            body,
+          });
+          assert.equal(rejectedQuery.status, 400, `${alias}${query} ${label}`);
+          assertPrivate(rejectedQuery.headers);
+          assert.deepEqual(await rejectedQuery.json(), { error: 'invalid_request' }, `${alias}${query} ${label}`);
+        }
+      }
+    }
+
+    // Preserve 400 invalid_request for JSON (malformed, bad charset, and valid) and 413 invalid_body over 32 KiB (even with query parameters).
     for (const [headers, body] of [
       [{ 'content-type': 'application/json' }, '{'],
       [{ 'content-type': 'application/json; charset=utf-16' }, '{}'],
@@ -1280,14 +1329,20 @@ test('issuer token boundary enforces active issuer, strict UTF-8 Content-Type/fo
       assert.deepEqual(await jsonRejected.json(), { error: 'invalid_request' });
     }
 
-    for (const [contentType, body] of [
-      ['application/x-www-form-urlencoded', `grant_type=${'a'.repeat(33 * 1024)}`],
-      ['application/json', JSON.stringify({ grant_type: 'a'.repeat(33 * 1024) })],
-    ] as const) {
-      const oversized = await fetch(activeUrl, { method: 'POST', headers: { 'content-type': contentType }, body });
-      assert.equal(oversized.status, 413, contentType);
-      assertPrivate(oversized.headers);
-      assert.deepEqual(await oversized.json(), { error: 'invalid_body' });
+    for (const targetUrl of [
+      activeUrl,
+      `${activeUrl}?pre-authorized_code=synthetic-code-123`,
+      `${origin}/issuer/${randomUUID()}/token?pre-authorized_code=synthetic-code-123`,
+    ]) {
+      for (const [contentType, body] of [
+        ['application/x-www-form-urlencoded', `grant_type=${'a'.repeat(33 * 1024)}`],
+        ['application/json', JSON.stringify({ grant_type: 'a'.repeat(33 * 1024) })],
+      ] as const) {
+        const oversized = await fetch(targetUrl, { method: 'POST', headers: { 'content-type': contentType }, body });
+        assert.equal(oversized.status, 413, `${targetUrl} ${contentType}`);
+        assertPrivate(oversized.headers);
+        assert.deepEqual(await oversized.json(), { error: 'invalid_body' });
+      }
     }
     assert.equal(downstreamCalls, 0);
 
@@ -1511,17 +1566,62 @@ test('issuer credential boundary enforces RFC 6750 Bearer syntax, DPoP rejection
         req.end(body);
       });
 
-    // Unknown/inactive issuer 404 precedes auth and DPoP checks.
+    // Unknown/inactive issuer 404 precedes query, auth, and DPoP checks (including case/trailing-slash aliases).
     const preAuthHeaderCases: Array<Record<string, string>> = [
       { 'content-type': 'application/json', authorization: 'Basic synthetic-creds' },
       { 'content-type': 'application/json', authorization: 'Bearer' },
       { 'content-type': 'application/json', authorization: 'Bearer synthetic-token', dpop: 'synthetic-dpop' },
     ];
-    for (const headers of preAuthHeaderCases) {
-      const unknownIssuer = await fetch(`${origin}/issuer/unknown-issuer/credential`, { method: 'POST', headers, body: validBody });
-      assert.equal(unknownIssuer.status, 404);
-      assertPrivate(unknownIssuer.headers);
-      assert.deepEqual(await unknownIssuer.json(), { error: 'unknown_issuer' });
+    for (const alias of ['credential', 'CREDENTIAL', 'credential/', 'CrEdEnTiAl/']) {
+      for (const query of ['', '?foo=bar', '?access_token=synthetic-token']) {
+        for (const headers of preAuthHeaderCases) {
+          const unknownIssuer = await fetch(`${origin}/issuer/unknown-issuer/${alias}${query}`, { method: 'POST', headers, body: validBody });
+          assert.equal(unknownIssuer.status, 404, `${alias}${query}`);
+          assertPrivate(unknownIssuer.headers);
+          assert.deepEqual(await unknownIssuer.json(), { error: 'unknown_issuer' });
+        }
+      }
+    }
+
+    // Bodies > 32 KiB return 413 invalid_body before query/auth checks on both unknown and active issuers.
+    const oversizedCredentialBody = JSON.stringify({ credential_configuration_id: 'membership', padding: 'x'.repeat(33 * 1024) });
+    for (const targetUrl of [
+      `${origin}/issuer/unknown-issuer/credential?access_token=synthetic-token`,
+      `${activeUrl}?access_token=synthetic-token`,
+    ]) {
+      const oversized = await fetch(targetUrl, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: 'Bearer synthetic-token' },
+        body: oversizedCredentialBody,
+      });
+      assert.equal(oversized.status, 413, targetUrl);
+      assertPrivate(oversized.headers);
+      assert.deepEqual(await oversized.json(), { error: 'invalid_body' });
+    }
+
+    // Active-issuer requests with any query string (including case/trailing-slash aliases) return 400 invalid_request before body parsing or auth challenges.
+    for (const alias of ['credential', 'CREDENTIAL', 'credential/', 'CrEdEnTiAl/']) {
+      for (const query of ['?', '?&', '?foo=bar', '?pre-authorized_code=synthetic-code-123', '?access_token=synthetic-token']) {
+        for (const [label, headers, body] of [
+          ['valid auth + valid body', { 'content-type': 'application/json', authorization: 'Bearer synthetic-token' }, validBody],
+          ['missing auth + valid body', { 'content-type': 'application/json' }, validBody],
+          ['malformed bearer + valid body', { 'content-type': 'application/json', authorization: 'Bearer' }, validBody],
+          ['malformed json + missing auth', { 'content-type': 'application/json' }, '{'],
+          ['wrong content-type + missing auth', { 'content-type': 'text/plain' }, 'hello'],
+          ['unknown config + valid auth', { 'content-type': 'application/json', authorization: 'Bearer synthetic-token' }, JSON.stringify({ credential_configuration_id: 'other', proofs: { jwt: ['synthetic-proof'] } })],
+          ['missing proofs + missing auth', { 'content-type': 'application/json' }, JSON.stringify({ credential_configuration_id: 'membership' })],
+        ] as const) {
+          const rejectedQuery = await fetch(`${origin}/issuer/${activeIssuerId}/${alias}${query}`, {
+            method: 'POST',
+            headers,
+            body,
+          });
+          assert.equal(rejectedQuery.status, 400, `${alias}${query} ${label}`);
+          assert.equal(rejectedQuery.headers.get('www-authenticate'), null, `${alias}${query} ${label}`);
+          assertPrivate(rejectedQuery.headers);
+          assert.deepEqual(await rejectedQuery.json(), { error: 'invalid_request' }, `${alias}${query} ${label}`);
+        }
+      }
     }
 
     // Body/shape/proof validation 400 precedes auth and DPoP checks.
@@ -2443,7 +2543,39 @@ test('body parser scoping, entity/disabled-endpoint guards, and Credo router bod
     const authValid = await sendRaw('POST', '/api/presentation-requests', { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json' }, '{}');
     assert.equal(authValid.status, 201);
 
-    // 5. Supported protocol POST endpoints still pass through rawBodyParser -> validator -> shield -> Credo router intact.
+    // 5. Supported protocol POST endpoints reject unexpected queries on token/credential and pass clean requests through rawBodyParser -> validator -> shield -> Credo router intact.
+    const tokenQueryRes = await sendRaw(
+      'POST',
+      `/issuer/${activeIssuer}/token?pre-authorized_code=synthetic-code`,
+      { 'content-type': 'application/x-www-form-urlencoded' },
+      new URLSearchParams({ grant_type: PREAUTHORIZED, 'pre-authorized_code': 'synthetic-code' }).toString(),
+    );
+    assert.equal(tokenQueryRes.status, 400, tokenQueryRes.text);
+    assert.equal(tokenQueryRes.headers['cache-control'], 'no-store');
+    assert.equal(tokenQueryRes.headers['referrer-policy'], 'no-referrer');
+    assert.deepEqual(JSON.parse(tokenQueryRes.text), { error: 'invalid_request' });
+    assert.equal(capturedTokenBody, undefined);
+
+    const credBody = { credential_configuration_id: 'membership', proofs: { jwt: ['synthetic-proof'] } };
+    const credQueryHeaderCases: Array<Record<string, string>> = [
+      { 'content-type': 'application/json', authorization: 'Bearer synthetic-token' },
+      { 'content-type': 'application/json' },
+    ];
+    for (const credQueryHeaders of credQueryHeaderCases) {
+      const credQueryRes = await sendRaw(
+        'POST',
+        `/issuer/${activeIssuer}/credential?access_token=synthetic-token`,
+        credQueryHeaders,
+        JSON.stringify(credBody),
+      );
+      assert.equal(credQueryRes.status, 400, credQueryRes.text);
+      assert.equal(credQueryRes.headers['cache-control'], 'no-store');
+      assert.equal(credQueryRes.headers['referrer-policy'], 'no-referrer');
+      assert.equal(credQueryRes.headers['www-authenticate'], undefined);
+      assert.deepEqual(JSON.parse(credQueryRes.text), { error: 'invalid_request' });
+    }
+    assert.equal(capturedCredentialBody, undefined);
+
     const nonceRes = await sendRaw('POST', `/issuer/${activeIssuer}/nonce`, {});
     assert.equal(nonceRes.status, 200, nonceRes.text);
     assert.deepEqual(JSON.parse(nonceRes.text), { c_nonce: 'synthetic-nonce-1', c_nonce_expires_in: 60 });
@@ -2461,7 +2593,6 @@ test('body parser scoping, entity/disabled-endpoint guards, and Credo router bod
     assert.equal(JSON.parse(tokenRes.text).error, 'invalid_grant');
     assert.deepEqual(capturedTokenBody, { grant_type: PREAUTHORIZED, 'pre-authorized_code': 'synthetic-code' });
 
-    const credBody = { credential_configuration_id: 'membership', proofs: { jwt: ['synthetic-proof'] } };
     const credRes = await sendRaw(
       'POST',
       `/issuer/${activeIssuer}/credential`,
