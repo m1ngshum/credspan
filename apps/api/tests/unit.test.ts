@@ -1042,6 +1042,8 @@ test('verifier direct_post.jwt boundary enforces active verifier, UTF-8 form env
       [{ 'content-type': 'application/json' }, '{'],
       [{ 'content-type': 'application/json; charset=utf-16' }, '{}'],
       [{ 'content-type': 'application/json' }, JSON.stringify({ response: compactPlaceholder })],
+      [{ 'content-type': 'application/x-www-form-urlencoded', 'content-encoding': 'gzip' }, `response=${compactPlaceholder}`],
+      [{ 'content-type': 'application/json', 'content-encoding': 'unknown-encoding' }, '{}'],
     ] as const) {
       const preInit = await fetch(`${origin}/verifier/active-verifier/authorize?session=${sessionId}`, { method: 'POST', headers, body });
       assert.equal(preInit.status, 404);
@@ -1063,6 +1065,7 @@ test('verifier direct_post.jwt boundary enforces active verifier, UTF-8 form env
         [{ 'content-type': 'application/x-www-form-urlencoded' }, 'garbage'],
         [{ 'content-type': 'application/json' }, '{'],
         [{ 'content-type': 'application/json; charset=utf-16' }, '{}'],
+        [{ 'content-type': 'application/x-www-form-urlencoded', 'content-encoding': 'gzip' }, `response=${compactPlaceholder}`],
       ] as const) {
         const inactive = await fetch(`${origin}/verifier/${randomUUID()}/${alias}?session=${sessionId}`, {
           method: 'POST',
@@ -1073,11 +1076,32 @@ test('verifier direct_post.jwt boundary enforces active verifier, UTF-8 form env
         assertPrivate(inactive.headers);
         assert.deepEqual(await inactive.json(), { error: 'unknown_verifier' });
       }
+      const oversizedUnknown = await fetch(`${origin}/verifier/${randomUUID()}/${alias}?session=${sessionId}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded', 'content-encoding': 'gzip' },
+        body: `response=${'x'.repeat(33 * 1024)}`,
+      });
+      assert.equal(oversizedUnknown.status, 413, `${alias} oversized gzip`);
+      assertPrivate(oversizedUnknown.headers);
+      assert.deepEqual(await oversizedUnknown.json(), { error: 'invalid_body' });
     }
     assert.equal(downstreamCalls, 0);
 
     const activePath = `/verifier/${activeVerifierId}/authorize`;
     const activeUrl = `${origin}${activePath}?session=${sessionId}`;
+
+    // Non-identity Content-Encoding on the active verifier is rejected with 400 invalid_request after entity guards.
+    for (const encodingHeaders of [
+      ['Content-Encoding', 'gzip', 'Content-Type', 'application/x-www-form-urlencoded'],
+      ['Content-Encoding', 'unknown-encoding', 'Content-Type', 'application/json'],
+      ['Content-Encoding', 'identity', 'Content-Encoding', 'gzip', 'Content-Type', 'application/x-www-form-urlencoded'],
+    ]) {
+      const badEncoding = await sendRaw(activePath + `?session=${sessionId}`, encodingHeaders, `response=${compactPlaceholder}`);
+      assert.equal(badEncoding.status, 400);
+      assertPrivate(badEncoding.headers);
+      assert.deepEqual(badEncoding.body, { error: 'invalid_request' });
+    }
+    assert.equal(downstreamCalls, 0);
 
     // Preserve JSON and 32 KiB limit contracts on the active verifier.
     for (const [headers, body] of [
@@ -1337,6 +1361,8 @@ test('issuer token boundary enforces active issuer, strict UTF-8 Content-Type/fo
       ['/issuer/active-issuer/token', { 'content-type': 'application/x-www-form-urlencoded; foo' }, validForm],
       ['/issuer/active-issuer/token', { 'content-type': 'application/json' }, '{'],
       ['/issuer/active-issuer/ToKeN/', { 'content-type': 'application/json; charset=utf-16' }, '{}'],
+      ['/issuer/active-issuer/token', { 'content-type': 'application/x-www-form-urlencoded', 'content-encoding': 'gzip' }, '{}'],
+      ['/issuer/active-issuer/TOKEN/', { 'content-type': 'application/json', 'content-encoding': 'unknown-encoding' }, '{}'],
     ] as const) {
       const preInit = await fetch(`${origin}${path}`, { method: 'POST', headers, body });
       assert.equal(preInit.status, 404, path);
@@ -1369,6 +1395,8 @@ test('issuer token boundary enforces active issuer, strict UTF-8 Content-Type/fo
         [{ 'content-type': 'application/x-www-form-urlencoded; charset=utf-16' }, 'grant_type=%ZZ'],
         [{ 'content-type': 'application/json' }, '{'],
         [{ 'content-type': 'application/json; charset=utf-16' }, '{}'],
+        [{ 'content-type': 'application/x-www-form-urlencoded', 'content-encoding': 'gzip' }, validForm],
+        [{ 'content-type': 'application/json', 'content-encoding': 'deflate' }, '{}'],
       ] as const) {
         const inactive = await fetch(`${origin}/issuer/${inactiveIssuer}/${alias}`, {
           method: 'POST',
@@ -1379,6 +1407,14 @@ test('issuer token boundary enforces active issuer, strict UTF-8 Content-Type/fo
         assertPrivate(inactive.headers);
         assert.deepEqual(await inactive.json(), { error: 'unknown_issuer' });
       }
+      const inactiveMultiEncoding = await sendRaw(
+        `/issuer/${inactiveIssuer}/${alias}`,
+        ['Content-Encoding', 'identity', 'Content-Encoding', 'gzip', 'Content-Type', 'application/x-www-form-urlencoded'],
+        validForm,
+      );
+      assert.equal(inactiveMultiEncoding.status, 404, `${alias} multi-encoding`);
+      assertPrivate(inactiveMultiEncoding.headers);
+      assert.deepEqual(inactiveMultiEncoding.body, { error: 'unknown_issuer' });
     }
     assert.equal(downstreamCalls, 0);
 
@@ -1427,16 +1463,28 @@ test('issuer token boundary enforces active issuer, strict UTF-8 Content-Type/fo
       activeUrl,
       `${activeUrl}?pre-authorized_code=synthetic-code-123`,
       `${origin}/issuer/${randomUUID()}/token?pre-authorized_code=synthetic-code-123`,
+      `${origin}/issuer/${randomUUID()}/TOKEN/?pre-authorized_code=synthetic-code-123`,
     ]) {
-      for (const [contentType, body] of [
-        ['application/x-www-form-urlencoded', `grant_type=${'a'.repeat(33 * 1024)}`],
-        ['application/json', JSON.stringify({ grant_type: 'a'.repeat(33 * 1024) })],
+      for (const [headers, body] of [
+        [{ 'content-type': 'application/x-www-form-urlencoded' }, `grant_type=${'a'.repeat(33 * 1024)}`],
+        [{ 'content-type': 'application/json' }, JSON.stringify({ grant_type: 'a'.repeat(33 * 1024) })],
+        [{ 'content-type': 'application/x-www-form-urlencoded', 'content-encoding': 'gzip' }, `grant_type=${'a'.repeat(33 * 1024)}`],
       ] as const) {
-        const oversized = await fetch(targetUrl, { method: 'POST', headers: { 'content-type': contentType }, body });
-        assert.equal(oversized.status, 413, `${targetUrl} ${contentType}`);
+        const oversized = await fetch(targetUrl, { method: 'POST', headers, body });
+        assert.equal(oversized.status, 413, `${targetUrl} ${headers['content-type']}`);
         assertPrivate(oversized.headers);
         assert.deepEqual(await oversized.json(), { error: 'invalid_body' });
       }
+    }
+    for (const encodingHeaders of [
+      ['Content-Encoding', 'gzip', 'Content-Type', 'application/x-www-form-urlencoded'],
+      ['Content-Encoding', 'unknown-encoding', 'Content-Type', 'application/x-www-form-urlencoded'],
+      ['Content-Encoding', 'identity', 'Content-Encoding', 'gzip', 'Content-Type', 'application/x-www-form-urlencoded'],
+    ]) {
+      const badEncoding = await sendRaw(activePath, encodingHeaders, validForm);
+      assert.equal(badEncoding.status, 400);
+      assertPrivate(badEncoding.headers);
+      assert.deepEqual(badEncoding.body, { error: 'invalid_request' });
     }
     assert.equal(downstreamCalls, 0);
 
@@ -1592,7 +1640,16 @@ test('issuer token boundary enforces active issuer, strict UTF-8 Content-Type/fo
       assert.deepEqual(lastTokenBody, expectedBody);
       assert.equal(Object.hasOwn(lastTokenBody as object, '__proto__'), false);
     }
-    assert.equal(downstreamCalls, validCases.length);
+    const identityAccepted = await fetch(`${origin}${activePath}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded', 'content-encoding': 'identity' },
+      body: `${validForm}&client_id=wallet-caf%C3%A9`,
+    });
+    assert.equal(identityAccepted.status, 200);
+    assertPrivate(identityAccepted.headers);
+    assert.deepEqual(await identityAccepted.json(), { ok: true });
+    assert.deepEqual(lastTokenBody, { grant_type: PREAUTHORIZED, 'pre-authorized_code': 'synthetic-code-123', client_id: 'wallet-café' });
+    assert.equal(downstreamCalls, validCases.length + 1);
   } finally { await listener.close(); }
 });
 
@@ -1668,7 +1725,11 @@ test('issuer credential boundary enforces RFC 6750 Bearer syntax, DPoP rejection
     ];
     for (const alias of ['credential', 'CREDENTIAL', 'credential/', 'CrEdEnTiAl/']) {
       for (const query of ['', '?foo=bar', '?access_token=synthetic-token']) {
-        for (const headers of preAuthHeaderCases) {
+        for (const headers of [
+          ...preAuthHeaderCases,
+          { 'content-type': 'application/json', 'content-encoding': 'gzip' },
+          { 'content-type': 'application/json', 'content-encoding': 'unknown-encoding', authorization: 'Bearer synthetic-token' },
+        ]) {
           const unknownIssuer = await fetch(`${origin}/issuer/unknown-issuer/${alias}${query}`, { method: 'POST', headers, body: validBody });
           assert.equal(unknownIssuer.status, 404, `${alias}${query}`);
           assertPrivate(unknownIssuer.headers);
@@ -1681,17 +1742,32 @@ test('issuer credential boundary enforces RFC 6750 Bearer syntax, DPoP rejection
     const oversizedCredentialBody = JSON.stringify({ credential_configuration_id: 'membership', padding: 'x'.repeat(33 * 1024) });
     for (const targetUrl of [
       `${origin}/issuer/unknown-issuer/credential?access_token=synthetic-token`,
+      `${origin}/issuer/unknown-issuer/CREDENTIAL/?access_token=synthetic-token`,
       `${activeUrl}?access_token=synthetic-token`,
     ]) {
-      const oversized = await fetch(targetUrl, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', authorization: 'Bearer synthetic-token' },
-        body: oversizedCredentialBody,
-      });
-      assert.equal(oversized.status, 413, targetUrl);
-      assertPrivate(oversized.headers);
-      assert.deepEqual(await oversized.json(), { error: 'invalid_body' });
+      for (const headers of [
+        { 'content-type': 'application/json', authorization: 'Bearer synthetic-token' },
+        { 'content-type': 'application/json', 'content-encoding': 'gzip', authorization: 'Bearer synthetic-token' },
+      ] as Array<Record<string, string>>) {
+        const oversized = await fetch(targetUrl, {
+          method: 'POST',
+          headers,
+          body: oversizedCredentialBody,
+        });
+        assert.equal(oversized.status, 413, targetUrl);
+        assertPrivate(oversized.headers);
+        assert.deepEqual(await oversized.json(), { error: 'invalid_body' });
+      }
     }
+    const activeCredBadEncoding = await sendRaw(
+      activePath,
+      ['Content-Encoding', 'gzip', 'Content-Type', 'application/json', 'Authorization', 'Bearer synthetic-token'],
+      validBody,
+    );
+    assert.equal(activeCredBadEncoding.status, 400);
+    assertPrivate(activeCredBadEncoding.headers);
+    assert.deepEqual(JSON.parse(activeCredBadEncoding.body), { error: 'invalid_credential_request' });
+    assert.equal(downstreamCalls, 0);
 
     // Active-issuer requests with any query string (including case/trailing-slash aliases) return 400 invalid_request before body parsing or auth challenges.
     for (const alias of ['credential', 'CREDENTIAL', 'credential/', 'CrEdEnTiAl/']) {
@@ -1929,6 +2005,8 @@ test('issuer nonce boundary enforces active issuer before body parsing and OpenI
       ['malformed param', { 'content-type': 'application/json; foo' }, ''],
       ['malformed media list', { 'content-type': 'application/json, text/plain' }, ''],
       ['malformed UTF-8 bytes', { 'content-type': 'application/json' }, Buffer.from([0xc3, 0x28])],
+      ['gzip content-encoding unencoded', { 'content-type': 'application/json', 'content-encoding': 'gzip' }, '{}'],
+      ['gzip content-encoding empty', { 'content-encoding': 'gzip' }, ''],
     ];
 
     // Pre-init and unknown/inactive issuers (including case/trailing-slash aliases) return 404 unknown_issuer before 400 checks.
@@ -1983,26 +2061,33 @@ test('issuer nonce boundary enforces active issuer before body parsing and OpenI
     const activeUrl = `${origin}${activePath}`;
 
     // Bodies > 32 KiB stay bounded at 413 invalid_body with privacy headers on both unknown and active issuers.
-    for (const path of [`/issuer/${randomUUID()}/nonce`, activePath]) {
-      const oversized = await fetch(`${origin}${path}`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: 'x'.repeat(33 * 1024),
-      });
-      assert.equal(oversized.status, 413, path);
-      assertPrivate(oversized.headers);
-      assert.deepEqual(await oversized.json(), { error: 'invalid_body' });
+    for (const path of [`/issuer/${randomUUID()}/nonce`, `/issuer/${randomUUID()}/NONCE/`, activePath]) {
+      for (const headers of [
+        { 'content-type': 'application/json' },
+        { 'content-type': 'application/json', 'content-encoding': 'gzip' },
+      ] as Array<Record<string, string>>) {
+        const oversized = await fetch(`${origin}${path}`, {
+          method: 'POST',
+          headers,
+          body: 'x'.repeat(33 * 1024),
+        });
+        assert.equal(oversized.status, 413, path);
+        assertPrivate(oversized.headers);
+        assert.deepEqual(await oversized.json(), { error: 'invalid_body' });
+      }
     }
 
-    // Pre-route 400 on the nonce path (such as unsupported Content-Encoding) maps to invalid_request.
-    const badEncoding = await sendRaw(
-      activePath,
-      ['Content-Encoding', 'gzip', 'Content-Type', 'application/json'],
-      '{}',
-    );
-    assert.equal(badEncoding.status, 400);
-    assertPrivate(badEncoding.headers);
-    assert.deepEqual(badEncoding.body, { error: 'invalid_request' });
+    // Unsupported Content-Encoding on the active nonce path maps to 400 invalid_request (even when empty).
+    for (const [encodingHeaders, body] of [
+      [['Content-Encoding', 'gzip', 'Content-Type', 'application/json'], '{}'],
+      [['Content-Encoding', 'gzip'], undefined],
+      [['Content-Encoding', 'identity', 'Content-Encoding', 'gzip'], undefined],
+    ] as const) {
+      const badEncoding = await sendRaw(activePath, [...encodingHeaders], body);
+      assert.equal(badEncoding.status, 400);
+      assertPrivate(badEncoding.headers);
+      assert.deepEqual(badEncoding.body, { error: 'invalid_request' });
+    }
 
     // Unexpected query parameters on the active issuer return 400 invalid_request.
     for (const query of ['?foo=bar', '?foo', '?&', '?']) {
@@ -2390,6 +2475,8 @@ test('body parser scoping, entity/disabled-endpoint guards, and Credo router bod
     ['json utf-16 empty content-length', { 'content-type': 'application/json; charset=utf-16', 'content-length': '0' }, ''],
     ['malformed form', { 'content-type': 'application/x-www-form-urlencoded' }, 'a=%ZZ'],
     ['form utf-16', { 'content-type': 'application/x-www-form-urlencoded; charset=utf-16' }, 'a=b'],
+    ['gzip content-encoding unencoded', { 'content-type': 'application/json', 'content-encoding': 'gzip' }, '{}'],
+    ['unknown content-encoding unencoded', { 'content-type': 'application/x-www-form-urlencoded', 'content-encoding': 'unknown-encoding' }, 'a=b'],
   ];
 
   const disabledEndpointPaths = (issuerId: string) =>
@@ -2516,16 +2603,31 @@ test('body parser scoping, entity/disabled-endpoint guards, and Credo router bod
     // Mount-root and empty-segment paths remain 404 unknown_issuer / unknown_verifier after activation.
     await assertRootAndEmptySegmentGuards('post-init');
 
-    // Unknown/inactive issuer and verifier remain 404 unknown_issuer / unknown_verifier even with malformed bodies.
+    // Unknown/inactive issuer and verifier remain 404 unknown_issuer / unknown_verifier even with malformed bodies or Content-Encoding.
     for (const [label, headers, body] of malformedPayloads) {
       for (const path of [
         ...disabledEndpointPaths(inactiveIssuer),
+        `/issuer/${inactiveIssuer}/token`,
+        `/issuer/${inactiveIssuer}/TOKEN/`,
+        `/issuer/${inactiveIssuer}/credential`,
+        `/issuer/${inactiveIssuer}/nonce`,
         `/issuer/${inactiveIssuer}/arbitrary/subpath`,
       ]) {
         const res = await sendRaw('POST', path, headers, body);
         assert.equal(res.status, 404, `inactive ${path} (${label})`);
         assert.equal(res.headers['cache-control'], 'no-store');
         assert.deepEqual(JSON.parse(res.text), { error: 'unknown_issuer' });
+      }
+      for (const path of [
+        `/verifier/${inactiveVerifier}/authorize`,
+        `/verifier/${inactiveVerifier}/AUTHORIZE/`,
+        `/verifier/${inactiveVerifier}/arbitrary/subpath`,
+      ]) {
+        const res = await sendRaw('POST', path, headers, body);
+        assert.equal(res.status, 404, `inactive ${path} (${label})`);
+        assert.equal(res.headers['cache-control'], 'no-store');
+        assert.equal(res.headers['referrer-policy'], 'no-referrer');
+        assert.deepEqual(JSON.parse(res.text), { error: 'unknown_verifier' });
       }
       for (const path of [
         `/verifier/${inactiveVerifier}/authorization-requests/${activeRequestId}`,
@@ -2677,6 +2779,22 @@ test('body parser scoping, entity/disabled-endpoint guards, and Credo router bod
     const nonceZeroRes = await sendRaw('POST', `/issuer/${activeIssuer}/nonce`, { 'content-length': '0', 'content-type': 'application/json' }, '');
     assert.equal(nonceZeroRes.status, 200, nonceZeroRes.text);
 
+    for (const [path, ct, body, expectedError] of [
+      [`/issuer/${activeIssuer}/token`, 'application/x-www-form-urlencoded', new URLSearchParams({ grant_type: PREAUTHORIZED, 'pre-authorized_code': 'synthetic-code' }).toString(), 'invalid_request'],
+      [`/issuer/${activeIssuer}/credential`, 'application/json', JSON.stringify(credBody), 'invalid_credential_request'],
+      [`/issuer/${activeIssuer}/nonce`, 'application/json', '{}', 'invalid_request'],
+      [`/verifier/${activeVerifier}/authorize?session=${activeSessionId}`, 'application/x-www-form-urlencoded', 'response=hdr..iv.ct.tag', 'invalid_request'],
+    ] as const) {
+      const gzipRejected = await sendRaw('POST', path, { 'content-type': ct, 'content-encoding': 'gzip' }, body);
+      assert.equal(gzipRejected.status, 400, path);
+      assert.equal(gzipRejected.headers['cache-control'], 'no-store', path);
+      assert.equal(gzipRejected.headers['referrer-policy'], 'no-referrer', path);
+      assert.deepEqual(JSON.parse(gzipRejected.text), { error: expectedError });
+    }
+    assert.equal(capturedTokenBody, undefined);
+    assert.equal(capturedCredentialBody, undefined);
+    assert.equal(capturedAuthorizeBody, undefined);
+
     const tokenRes = await sendRaw(
       'POST',
       `/issuer/${activeIssuer}/token`,
@@ -2708,13 +2826,23 @@ test('body parser scoping, entity/disabled-endpoint guards, and Credo router bod
 
     for (const [path, ct] of [
       [`/issuer/${activeIssuer}/token`, 'application/x-www-form-urlencoded'],
+      [`/issuer/${inactiveIssuer}/token`, 'application/x-www-form-urlencoded'],
+      [`/issuer/${inactiveIssuer}/TOKEN/`, 'application/x-www-form-urlencoded'],
       [`/issuer/${activeIssuer}/credential`, 'application/json'],
+      [`/issuer/${inactiveIssuer}/credential`, 'application/json'],
       [`/issuer/${activeIssuer}/nonce`, 'application/json'],
+      [`/issuer/${inactiveIssuer}/nonce`, 'application/json'],
       [`/verifier/${activeVerifier}/authorize?session=${activeSessionId}`, 'application/x-www-form-urlencoded'],
+      [`/verifier/${inactiveVerifier}/authorize?session=${activeSessionId}`, 'application/x-www-form-urlencoded'],
     ]) {
-      const tooLarge = await sendRaw('POST', path, { 'content-type': ct }, oversizedBody);
-      assert.equal(tooLarge.status, 413, path);
-      assert.deepEqual(JSON.parse(tooLarge.text), { error: 'invalid_body' });
+      for (const headers of [
+        { 'content-type': ct },
+        { 'content-type': ct, 'content-encoding': 'gzip' },
+      ] as Array<Record<string, string>>) {
+        const tooLarge = await sendRaw('POST', path, headers, oversizedBody);
+        assert.equal(tooLarge.status, 413, `${path} ${JSON.stringify(headers)}`);
+        assert.deepEqual(JSON.parse(tooLarge.text), { error: 'invalid_body' });
+      }
     }
   } finally {
     await app.close();

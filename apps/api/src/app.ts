@@ -114,14 +114,105 @@ const AUTHORIZE_ENDPOINT_PATH = /^\/verifier\/[^/]+\/authorize\/?$/i;
 const TOKEN_ENDPOINT_PATH = /^\/issuer\/[^/]+\/token\/?$/i;
 const NONCE_ENDPOINT_PATH = /^\/issuer\/[^/]+\/nonce\/?$/i;
 const MANAGEMENT_API_PATH = /^\/api(?:\/|$)/i;
+const MAX_PROTOCOL_BODY_BYTES = 32 * 1024;
+
+function readRawProtocolBody(
+  request: express.Request,
+  _response: express.Response,
+  next: express.NextFunction,
+) {
+  if (request.readableEnded || !request.readable) {
+    next();
+    return;
+  }
+  if (!Object.hasOwn(request, 'body')) {
+    request.body = undefined;
+  }
+  const hasTransferEncoding = request.headers['transfer-encoding'] !== undefined;
+  const contentLengthHeader = request.headers['content-length'];
+  const expectedLength = contentLengthHeader !== undefined && contentLengthHeader.trim() !== ''
+    ? Number(contentLengthHeader)
+    : undefined;
+  if (!hasTransferEncoding && (expectedLength === undefined || Number.isNaN(expectedLength))) {
+    next();
+    return;
+  }
+  if (expectedLength !== undefined && (!Number.isInteger(expectedLength) || expectedLength < 0)) {
+    next({ type: 'request.size.invalid' });
+    return;
+  }
+
+  let tooLarge = expectedLength !== undefined && expectedLength > MAX_PROTOCOL_BODY_BYTES;
+  let received = 0;
+  let settled = false;
+  const chunks: Buffer[] = [];
+
+  const cleanup = () => {
+    request.off('data', onData);
+    request.off('end', onEnd);
+    request.off('error', onError);
+    request.off('aborted', onAborted);
+    request.off('close', onClose);
+  };
+  const finishWithError = (error: { type: string }) => {
+    if (settled) return;
+    settled = true;
+    cleanup();
+    next(error);
+  };
+  const onData = (chunk: Buffer | string) => {
+    if (settled) return;
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    received += buffer.length;
+    if (tooLarge) return;
+    if (received > MAX_PROTOCOL_BODY_BYTES) {
+      tooLarge = true;
+      chunks.length = 0;
+      return;
+    }
+    chunks.push(buffer);
+  };
+  const onEnd = () => {
+    if (settled) return;
+    if (tooLarge) {
+      finishWithError({ type: 'entity.too.large' });
+      return;
+    }
+    if (expectedLength !== undefined && received !== expectedLength) {
+      finishWithError({ type: 'request.size.invalid' });
+      return;
+    }
+    settled = true;
+    cleanup();
+    request.body = Buffer.concat(chunks);
+    next();
+  };
+  const onError = () => {
+    finishWithError({ type: tooLarge ? 'entity.too.large' : 'entity.parse.failed' });
+  };
+  const onAborted = () => {
+    finishWithError({ type: 'request.aborted' });
+  };
+  const onClose = () => {
+    if (settled) return;
+    settled = true;
+    cleanup();
+  };
+
+  request.on('data', onData);
+  request.on('end', onEnd);
+  request.on('error', onError);
+  request.on('aborted', onAborted);
+  request.on('close', onClose);
+  request.resume();
+}
 
 /** Install the bounded JSON and URL-encoded body parsers and error mapper. */
 export function installBodyParsers(server: express.Express) {
-  const rawBodyParser = express.raw({ type: () => true, limit: '32kb' });
-  // Buffer raw bytes up to 32 KiB so unknown/inactive route guards run before 400 header/body checks.
+  // Buffer raw wire bytes up to 32 KiB without inflating Content-Encoding so entity guards run before 400 encoding/body checks.
   server.post(
     [CREDENTIAL_ENDPOINT_PATH, AUTHORIZE_ENDPOINT_PATH, TOKEN_ENDPOINT_PATH, NONCE_ENDPOINT_PATH],
-    rawBodyParser,
+    readRawProtocolBody,
   );
   // Scope eager JSON/form parsing to POST /api so GET routes and entity/disabled-endpoint guards never reject unexpected bodies first.
   server.post(
