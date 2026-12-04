@@ -129,7 +129,9 @@ test('hosted profile permits only the fixed HTTPS origin with native verify-full
 });
 
 test('JSON duplicate member detection checks top-level and proof member names', async () => {
-  const { hasDuplicateJsonMembers } = await import('../src/app.js');
+  const { hasDuplicateJsonMembers } = await import('../src/http.js');
+  const { hasDuplicateJsonMembers: reexported } = await import('../src/app.js');
+  assert.equal(reexported, hasDuplicateJsonMembers);
   for (const duplicate of [
     '{"a":1,"a":2}',
     '{"a":1,"a":1}',
@@ -349,10 +351,147 @@ test('credential JSON parsing boundary enforces UTF-8 and rejects repeated membe
   } finally { await listener.close(); }
 });
 
+test('issuer credential boundary enforces active issuer before Content-Type, UTF-8, and JSON duplicate-member checks', async () => {
+  const { randomUUID } = await import('node:crypto');
+  const { request: httpRequest } = await import('node:http');
+  const express = (await import('express')).default;
+  const { installRequestBoundaries } = await import('../src/app.js');
+  const { installActiveIssuerGuard, validateCredentialRequest } = await import('../src/runtime.js');
+
+  const server = express();
+  server.disable('x-powered-by');
+  let activeIssuerId = '';
+  let downstreamCalls = 0;
+
+  const listener = await new Promise<import('node:net').AddressInfo & { close: () => Promise<void> }>(resolve => {
+    const httpServer = server.listen(0, '127.0.0.1', () => {
+      const address = httpServer.address() as import('node:net').AddressInfo;
+      installRequestBoundaries(server, {
+        publicUrl: `http://127.0.0.1:${address.port}`,
+        hosted: false,
+        port: address.port,
+        apiKey: 'm'.repeat(32),
+      });
+      installActiveIssuerGuard(server, () => activeIssuerId);
+      server.post('/issuer/:issuerId/credential', validateCredentialRequest, (_request, response) => {
+        downstreamCalls++;
+        response.status(200).json({ ok: true });
+      });
+      resolve({ ...address, close: () => new Promise(done => httpServer.close(() => done())) });
+    });
+  });
+
+  try {
+    const origin = `http://127.0.0.1:${listener.port}`;
+    const malformedUtf8 = Buffer.concat([
+      Buffer.from('{"credential_configuration_id":"membership","wallet_extension":{"label":"'),
+      Buffer.from([0xc3, 0x28]),
+      Buffer.from('"}}'),
+    ]);
+    const duplicateJson = '{"credential_configuration_id":"membership","credential_configuration_id":"membership"}';
+    const assertPrivate = (headers: Headers | Record<string, string | string[] | undefined>) => {
+      if (headers instanceof Headers) {
+        assert.equal(headers.get('cache-control'), 'no-store');
+        assert.equal(headers.get('referrer-policy'), 'no-referrer');
+      } else {
+        assert.equal(headers['cache-control'], 'no-store');
+        assert.equal(headers['referrer-policy'], 'no-referrer');
+      }
+    };
+    const sendRaw = (
+      path: string,
+      headers: string[],
+      body: string | Buffer,
+    ) => new Promise<{ status: number; headers: Record<string, string | string[] | undefined>; body: unknown }>((resolve, reject) => {
+      const req = httpRequest(`${origin}${path}`, {
+        method: 'POST',
+        headers: ['Host', new URL(origin).host, ...headers],
+      }, async res => {
+        const chunks: Buffer[] = [];
+        for await (const chunk of res) chunks.push(chunk);
+        resolve({ status: res.statusCode!, headers: res.headers, body: JSON.parse(Buffer.concat(chunks).toString()) });
+      });
+      req.on('error', reject);
+      req.end(body);
+    });
+
+    const invalidRequests: Array<[string, Record<string, string>, string | Buffer<ArrayBuffer>]> = [
+      ['malformed JSON', { 'content-type': 'application/json' }, '{'],
+      ['charset=utf-16', { 'content-type': 'application/json; charset=utf-16' }, '{}'],
+      ['malformed UTF-8 bytes', { 'content-type': 'application/json' }, malformedUtf8],
+      ['duplicate JSON keys', { 'content-type': 'application/json' }, duplicateJson],
+    ];
+
+    // Pre-init and unknown/inactive issuers (including case/trailing-slash aliases) return 404 unknown_issuer.
+    for (const alias of ['credential', 'CREDENTIAL', 'credential/', 'CrEdEnTiAl/']) {
+      for (const [label, headers, body] of invalidRequests) {
+        const preInit = await fetch(`${origin}/issuer/active-issuer/${alias}`, { method: 'POST', headers, body });
+        assert.equal(preInit.status, 404, `pre-init ${alias} ${label}`);
+        assertPrivate(preInit.headers);
+        assert.deepEqual(await preInit.json(), { error: 'unknown_issuer' });
+      }
+      const preInitMultiCt = await sendRaw(
+        `/issuer/active-issuer/${alias}`,
+        ['Content-Type', 'application/json; charset=utf-8', 'Content-Type', 'application/json; charset=utf-16'],
+        '{}',
+      );
+      assert.equal(preInitMultiCt.status, 404, `pre-init multi-ct ${alias}`);
+      assertPrivate(preInitMultiCt.headers);
+      assert.deepEqual(preInitMultiCt.body, { error: 'unknown_issuer' });
+    }
+
+    activeIssuerId = 'active-issuer';
+    for (const alias of ['credential', 'CREDENTIAL', 'credential/', 'CrEdEnTiAl/']) {
+      const inactiveIssuer = randomUUID();
+      for (const [label, headers, body] of invalidRequests) {
+        const inactive = await fetch(`${origin}/issuer/${inactiveIssuer}/${alias}`, { method: 'POST', headers, body });
+        assert.equal(inactive.status, 404, `inactive ${alias} ${label}`);
+        assertPrivate(inactive.headers);
+        assert.deepEqual(await inactive.json(), { error: 'unknown_issuer' });
+      }
+      const inactiveMultiCt = await sendRaw(
+        `/issuer/${inactiveIssuer}/${alias}`,
+        ['Content-Type', 'application/json; charset=utf-8', 'Content-Type', 'application/json; charset=utf-16'],
+        '{}',
+      );
+      assert.equal(inactiveMultiCt.status, 404, `inactive multi-ct ${alias}`);
+      assertPrivate(inactiveMultiCt.headers);
+      assert.deepEqual(inactiveMultiCt.body, { error: 'unknown_issuer' });
+    }
+
+    // Active issuer preserves 400 invalid_credential_request and 413 invalid_body contracts.
+    for (const [label, headers, body] of invalidRequests) {
+      const rejected = await fetch(`${origin}/issuer/${activeIssuerId}/credential`, { method: 'POST', headers, body });
+      assert.equal(rejected.status, 400, `active ${label}`);
+      assertPrivate(rejected.headers);
+      assert.deepEqual(await rejected.json(), { error: 'invalid_credential_request' });
+    }
+    const activeMultiCt = await sendRaw(
+      `/issuer/${activeIssuerId}/credential`,
+      ['Content-Type', 'application/json; charset=utf-8', 'Content-Type', 'application/json; charset=utf-16'],
+      '{}',
+    );
+    assert.equal(activeMultiCt.status, 400);
+    assertPrivate(activeMultiCt.headers);
+    assert.deepEqual(activeMultiCt.body, { error: 'invalid_credential_request' });
+
+    const oversized = await fetch(`${origin}/issuer/${activeIssuerId}/credential`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ credential_configuration_id: 'membership', padding: 'x'.repeat(33 * 1024) }),
+    });
+    assert.equal(oversized.status, 413);
+    assertPrivate(oversized.headers);
+    assert.deepEqual(await oversized.json(), { error: 'invalid_body' });
+    assert.equal(downstreamCalls, 0);
+  } finally { await listener.close(); }
+});
+
 test('management Bearer guard runs after host, origin, and maintenance checks and before body parsing', async () => {
   const express = (await import('express')).default;
   const { request: httpRequest } = await import('node:http');
   const { installRequestBoundaries } = await import('../src/app.js');
+  const { installActiveIssuerGuard, validateCredentialRequest, validateTokenRequest } = await import('../src/runtime.js');
   const apiKey = 'm'.repeat(32);
   const server = express();
   server.disable('x-powered-by');
@@ -372,8 +511,9 @@ test('management Bearer guard runs after host, origin, and maintenance checks an
         apiCalls++;
         response.status(200).json({ ok: true, body: request.body });
       });
-      server.post('/issuer/active/credential', (_request, response) => response.status(200).json({ ok: true }));
-      server.post('/issuer/active/token', (_request, response) => response.status(200).json({ ok: true }));
+      installActiveIssuerGuard(server, () => 'active');
+      server.post('/issuer/:issuerId/credential', validateCredentialRequest, (_request, response) => response.status(200).json({ ok: true }));
+      server.post('/issuer/:issuerId/token', validateTokenRequest, (_request, response) => response.status(200).json({ ok: true }));
       resolve({ ...address, close: () => new Promise(done => httpServer.close(() => done())) });
     });
   });
@@ -796,11 +936,14 @@ test('verifier direct_post.jwt boundary enforces active verifier, UTF-8 form env
       req.end(body);
     });
 
-    // Unknown or pre-init verifier IDs return 404 unknown_verifier even for malformed forms, bad charsets, or multiple Content-Type headers.
+    // Unknown or pre-init verifier IDs return 404 unknown_verifier even for malformed forms, bad charsets, JSON payloads, or multiple Content-Type headers.
     for (const [headers, body] of [
       [{ 'content-type': 'application/x-www-form-urlencoded' }, 'garbage'],
       [{ 'content-type': 'application/x-www-form-urlencoded; charset=utf-16' }, `response=${compactPlaceholder}`],
       [{ 'content-type': 'application/x-www-form-urlencoded; charset=' }, `response=%ZZ`],
+      [{ 'content-type': 'application/json' }, '{'],
+      [{ 'content-type': 'application/json; charset=utf-16' }, '{}'],
+      [{ 'content-type': 'application/json' }, JSON.stringify({ response: compactPlaceholder })],
     ] as const) {
       const preInit = await fetch(`${origin}/verifier/active-verifier/authorize?session=${sessionId}`, { method: 'POST', headers, body });
       assert.equal(preInit.status, 404);
@@ -817,28 +960,42 @@ test('verifier direct_post.jwt boundary enforces active verifier, UTF-8 form env
     assert.deepEqual(unknownMultipleCt.body, { error: 'unknown_verifier' });
 
     activeVerifierId = 'active-verifier';
-    const inactive = await fetch(`${origin}/verifier/${randomUUID()}/authorize?session=${sessionId}`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/x-www-form-urlencoded' },
-      body: 'garbage',
-    });
-    assert.equal(inactive.status, 404);
-    assertPrivate(inactive.headers);
-    assert.deepEqual(await inactive.json(), { error: 'unknown_verifier' });
+    for (const alias of ['authorize', 'AUTHORIZE', 'authorize/', 'AuThOrIzE/']) {
+      for (const [headers, body] of [
+        [{ 'content-type': 'application/x-www-form-urlencoded' }, 'garbage'],
+        [{ 'content-type': 'application/json' }, '{'],
+        [{ 'content-type': 'application/json; charset=utf-16' }, '{}'],
+      ] as const) {
+        const inactive = await fetch(`${origin}/verifier/${randomUUID()}/${alias}?session=${sessionId}`, {
+          method: 'POST',
+          headers,
+          body,
+        });
+        assert.equal(inactive.status, 404, alias);
+        assertPrivate(inactive.headers);
+        assert.deepEqual(await inactive.json(), { error: 'unknown_verifier' });
+      }
+    }
     assert.equal(downstreamCalls, 0);
 
     const activePath = `/verifier/${activeVerifierId}/authorize`;
     const activeUrl = `${origin}${activePath}?session=${sessionId}`;
 
     // Preserve JSON and 32 KiB limit contracts on the active verifier.
-    const malformedJson = await fetch(activeUrl, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: '{',
-    });
-    assert.equal(malformedJson.status, 400);
-    assertPrivate(malformedJson.headers);
-    assert.deepEqual(await malformedJson.json(), { error: 'invalid_body' });
+    for (const [headers, body] of [
+      [{ 'content-type': 'application/json' }, '{'],
+      [{ 'content-type': 'application/json; charset=utf-16' }, '{}'],
+      [{ 'content-type': 'application/json' }, Buffer.from([0x7b, 0xc3, 0x28, 0x7d])],
+    ] as const) {
+      const malformedJson = await fetch(activeUrl, {
+        method: 'POST',
+        headers,
+        body,
+      });
+      assert.equal(malformedJson.status, 400);
+      assertPrivate(malformedJson.headers);
+      assert.deepEqual(await malformedJson.json(), { error: 'invalid_body' });
+    }
 
     const validJson = await fetch(activeUrl, {
       method: 'POST',
@@ -1061,13 +1218,15 @@ test('issuer token boundary enforces active issuer, strict UTF-8 Content-Type/fo
       req.end(body);
     });
 
-    // Pre-init and unknown/inactive issuers (including case and trailing-slash aliases) return 404 unknown_issuer even on malformed envelopes.
+    // Pre-init and unknown/inactive issuers (including case and trailing-slash aliases) return 404 unknown_issuer even on malformed envelopes or JSON payloads.
     for (const [path, headers, body] of [
       ['/issuer/active-issuer/token', { 'content-type': 'application/x-www-form-urlencoded' }, 'garbage'],
       ['/issuer/active-issuer/TOKEN/', { 'content-type': 'application/x-www-form-urlencoded; charset=utf-16' }, validForm],
       ['/issuer/active-issuer/ToKeN/', { 'content-type': 'application/x-www-form-urlencoded; charset=iso-8859-1' }, validForm],
       ['/issuer/active-issuer/token', { 'content-type': 'application/x-www-form-urlencoded; charset=' }, 'grant_type=%ZZ'],
       ['/issuer/active-issuer/token', { 'content-type': 'application/x-www-form-urlencoded; foo' }, validForm],
+      ['/issuer/active-issuer/token', { 'content-type': 'application/json' }, '{'],
+      ['/issuer/active-issuer/ToKeN/', { 'content-type': 'application/json; charset=utf-16' }, '{}'],
     ] as const) {
       const preInit = await fetch(`${origin}${path}`, { method: 'POST', headers, body });
       assert.equal(preInit.status, 404, path);
@@ -1085,25 +1244,35 @@ test('issuer token boundary enforces active issuer, strict UTF-8 Content-Type/fo
 
     activeIssuerId = 'active-issuer';
     for (const alias of ['token', 'TOKEN', 'token/', 'ToKeN/']) {
-      const inactive = await fetch(`${origin}/issuer/${randomUUID()}/${alias}`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/x-www-form-urlencoded; charset=utf-16' },
-        body: 'grant_type=%ZZ',
-      });
-      assert.equal(inactive.status, 404, alias);
-      assertPrivate(inactive.headers);
-      assert.deepEqual(await inactive.json(), { error: 'unknown_issuer' });
+      for (const [headers, body] of [
+        [{ 'content-type': 'application/x-www-form-urlencoded; charset=utf-16' }, 'grant_type=%ZZ'],
+        [{ 'content-type': 'application/json' }, '{'],
+        [{ 'content-type': 'application/json; charset=utf-16' }, '{}'],
+      ] as const) {
+        const inactive = await fetch(`${origin}/issuer/${randomUUID()}/${alias}`, {
+          method: 'POST',
+          headers,
+          body,
+        });
+        assert.equal(inactive.status, 404, alias);
+        assertPrivate(inactive.headers);
+        assert.deepEqual(await inactive.json(), { error: 'unknown_issuer' });
+      }
     }
     assert.equal(downstreamCalls, 0);
 
     const activePath = `/issuer/${activeIssuerId}/token`;
     const activeUrl = `${origin}${activePath}`;
 
-    // Preserve 400 invalid_request for JSON (malformed and valid) and 413 invalid_body over 32 KiB.
-    for (const body of ['{', JSON.stringify({ grant_type: PREAUTHORIZED, 'pre-authorized_code': 'synthetic-code-123' })]) {
+    // Preserve 400 invalid_request for JSON (malformed, bad charset, and valid) and 413 invalid_body over 32 KiB.
+    for (const [headers, body] of [
+      [{ 'content-type': 'application/json' }, '{'],
+      [{ 'content-type': 'application/json; charset=utf-16' }, '{}'],
+      [{ 'content-type': 'application/json' }, JSON.stringify({ grant_type: PREAUTHORIZED, 'pre-authorized_code': 'synthetic-code-123' })],
+    ] as const) {
       const jsonRejected = await fetch(activeUrl, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers,
         body,
       });
       assert.equal(jsonRejected.status, 400, body);
