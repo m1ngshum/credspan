@@ -960,6 +960,119 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
       assert.equal(activeMultiCt.headers['referrer-policy'], 'no-referrer');
       assert.deepEqual(activeMultiCt.body, { error: 'invalid_request' });
 
+      // Live PostgreSQL active/inactive issuer checks on /nonce aliases before Credo's createNonce runs.
+      const trackedCreateNonce = issuerService.createNonce.bind(issuerService);
+      let nonceCalls = 0;
+      issuerService.createNonce = async (...args) => {
+        nonceCalls++;
+        return trackedCreateNonce(...args);
+      };
+      try {
+        for (const candidateIssuerId of [alternate.issuerId, randomUUID()]) {
+          for (const alias of ['nonce', 'NONCE', 'nonce/', 'NoNcE/']) {
+            for (const [label, headers, body] of [
+              ['malformed json', { 'content-type': 'application/json' }, '{'],
+              ['non-empty json', { 'content-type': 'application/json' }, '{}'],
+              ['utf-16 charset', { 'content-type': 'application/json; charset=utf-16' }, ''],
+              ['non-empty text', { 'content-type': 'text/plain' }, 'hello'],
+            ] as const) {
+              const rejected = await fetch(`${origin}/issuer/${candidateIssuerId}/${alias}`, { method: 'POST', headers, body });
+              assert.equal(rejected.status, 404, `${candidateIssuerId} ${alias} ${label}`);
+              assertPrivateHeaders(rejected);
+              assert.deepEqual(await rejected.json(), { error: 'unknown_issuer' });
+            }
+            const rejectedQuery = await fetch(`${origin}/issuer/${candidateIssuerId}/${alias}?unexpected=1`, { method: 'POST' });
+            assert.equal(rejectedQuery.status, 404, `${candidateIssuerId} ${alias} query`);
+            assertPrivateHeaders(rejectedQuery);
+            assert.deepEqual(await rejectedQuery.json(), { error: 'unknown_issuer' });
+
+            const multiCtNonce = await new Promise<{ status: number; headers: Record<string, string | string[] | undefined>; body: unknown }>((resolve, reject) => {
+              const req = httpRequest(`${origin}/issuer/${candidateIssuerId}/${alias}`, {
+                method: 'POST',
+                headers: [
+                  'Host', new URL(origin).host,
+                  'Content-Type', 'application/json; charset=utf-8',
+                  'Content-Type', 'application/json; charset=utf-16',
+                ],
+              }, async res => {
+                const chunks: Buffer[] = [];
+                for await (const chunk of res) chunks.push(chunk);
+                resolve({ status: res.statusCode!, headers: res.headers, body: JSON.parse(Buffer.concat(chunks).toString()) });
+              });
+              req.on('error', reject);
+              req.end('{}');
+            });
+            assert.equal(multiCtNonce.status, 404, `${candidateIssuerId} ${alias} multi-ct`);
+            assert.equal(multiCtNonce.headers['cache-control'], 'no-store');
+            assert.equal(multiCtNonce.headers['referrer-policy'], 'no-referrer');
+            assert.deepEqual(multiCtNonce.body, { error: 'unknown_issuer' });
+          }
+        }
+        const oversizedNonce = await fetch(`${origin}${issuerPath}/nonce`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: 'x'.repeat(33 * 1024),
+        });
+        assert.equal(oversizedNonce.status, 413);
+        assertPrivateHeaders(oversizedNonce);
+        assert.deepEqual(await oversizedNonce.json(), { error: 'invalid_body' });
+
+        for (const [label, path, headers, body] of [
+          ['non-empty json', `${issuerPath}/nonce`, { 'content-type': 'application/json' }, '{}'],
+          ['malformed json', `${issuerPath}/NONCE/`, { 'content-type': 'application/json' }, '{'],
+          ['non-empty form', `${issuerPath}/nonce`, { 'content-type': 'application/x-www-form-urlencoded' }, 'a=b'],
+          ['non-empty text', `${issuerPath}/nonce`, { 'content-type': 'text/plain' }, 'hello'],
+          ['utf-16 charset', `${issuerPath}/nonce`, { 'content-type': 'application/json; charset=utf-16' }, ''],
+          ['empty charset', `${issuerPath}/nonce`, { 'content-type': 'application/json; charset=' }, ''],
+          ['unexpected query', `${issuerPath}/nonce?unexpected=1`, {}, ''],
+        ] as const) {
+          const rejected = await fetch(`${origin}${path}`, { method: 'POST', headers, body });
+          assert.equal(rejected.status, 400, label);
+          assertPrivateHeaders(rejected);
+          assert.deepEqual(await rejected.json(), { error: 'invalid_request' }, label);
+        }
+        const activeNonceMultiCt = await new Promise<{ status: number; headers: Record<string, string | string[] | undefined>; body: unknown }>((resolve, reject) => {
+          const req = httpRequest(`${origin}${issuerPath}/nonce`, {
+            method: 'POST',
+            headers: [
+              'Host', new URL(origin).host,
+              'Content-Type', 'application/json; charset=utf-8',
+              'Content-Type', 'application/json; charset=utf-16',
+            ],
+          }, async res => {
+            const chunks: Buffer[] = [];
+            for await (const chunk of res) chunks.push(chunk);
+            resolve({ status: res.statusCode!, headers: res.headers, body: JSON.parse(Buffer.concat(chunks).toString()) });
+          });
+          req.on('error', reject);
+          req.end();
+        });
+        assert.equal(activeNonceMultiCt.status, 400);
+        assert.equal(activeNonceMultiCt.headers['cache-control'], 'no-store');
+        assert.equal(activeNonceMultiCt.headers['referrer-policy'], 'no-referrer');
+        assert.deepEqual(activeNonceMultiCt.body, { error: 'invalid_request' });
+        assert.equal(nonceCalls, 0);
+
+        const validNonceCases: Array<[string, Record<string, string>]> = [
+          [new URL(metadata.nonce_endpoint).pathname, {}],
+          [`${issuerPath}/NONCE`, {}],
+          [`${issuerPath}/nonce/`, {}],
+          [`${issuerPath}/NoNcE/`, { 'content-type': 'application/json; charset=utf-8' }],
+        ];
+        for (const [path, headers] of validNonceCases) {
+          const okNonce = await fetch(`${origin}${path}`, { method: 'POST', headers });
+          assert.equal(okNonce.status, 200, path);
+          assertPrivateHeaders(okNonce);
+          assert.equal(okNonce.headers.get('pragma'), 'no-cache');
+          const noncePayload = await okNonce.json() as { c_nonce: unknown };
+          assert.equal(typeof noncePayload.c_nonce, 'string');
+          assert.ok((noncePayload.c_nonce as string).length > 0);
+        }
+        assert.equal(nonceCalls, validNonceCases.length);
+      } finally {
+        issuerService.createNonce = trackedCreateNonce;
+      }
+
       assert.equal((await info(issued.id)).tokenConsumed, false);
       const responses = await Promise.all([token(issuer, code), token(issuer, code, secondPort)]);
       assert.deepEqual(responses.map(response => response.status).sort(), [200, 400]);

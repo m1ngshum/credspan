@@ -112,12 +112,16 @@ async function bounded<T>(work: Promise<T>, milliseconds: number): Promise<T> {
 const CREDENTIAL_ENDPOINT_PATH = /^\/issuer\/[^/]+\/credential\/?$/i;
 const AUTHORIZE_ENDPOINT_PATH = /^\/verifier\/[^/]+\/authorize\/?$/i;
 const TOKEN_ENDPOINT_PATH = /^\/issuer\/[^/]+\/token\/?$/i;
+const NONCE_ENDPOINT_PATH = /^\/issuer\/[^/]+\/nonce\/?$/i;
 
 /** Install the bounded JSON and URL-encoded body parsers and error mapper. */
 export function installBodyParsers(server: express.Express) {
   const rawBodyParser = express.raw({ type: () => true, limit: '32kb' });
   // Buffer raw bytes up to 32 KiB so unknown/inactive route guards run before 400 header/body checks.
-  server.post([CREDENTIAL_ENDPOINT_PATH, AUTHORIZE_ENDPOINT_PATH, TOKEN_ENDPOINT_PATH], rawBodyParser);
+  server.post(
+    [CREDENTIAL_ENDPOINT_PATH, AUTHORIZE_ENDPOINT_PATH, TOKEN_ENDPOINT_PATH, NONCE_ENDPOINT_PATH],
+    rawBodyParser,
+  );
   server.use(express.json({
     limit: '32kb',
     // Retain buffered decoding for JSON requests to the other routes.
@@ -131,13 +135,15 @@ export function installBodyParsers(server: express.Express) {
     const isPost = request.method === 'POST';
     // RFC 6749 §5.2 applies even when body parsing fails before the token handler.
     const malformedTokenBody = status === 400 && isPost && TOKEN_ENDPOINT_PATH.test(request.path);
+    // OpenID4VCI 1.0 §7.1 maps pre-route 400 failures on the nonce endpoint to invalid_request.
+    const malformedNonceBody = status === 400 && isPost && NONCE_ENDPOINT_PATH.test(request.path);
     // OpenID4VCI 1.0 §8.3.1.2 covers malformed JSON, charset, and UTF-8 failures before the issuer route.
     const malformedCredentialJson = status === 400 && isPost &&
       CREDENTIAL_ENDPOINT_PATH.test(request.path) && request.is('application/json');
     const malformedAuthorizeForm = status === 400 && isPost &&
       AUTHORIZE_ENDPOINT_PATH.test(request.path) && request.is('application/x-www-form-urlencoded');
     response.status(status).json({
-      error: malformedTokenBody || malformedAuthorizeForm
+      error: malformedTokenBody || malformedNonceBody || malformedAuthorizeForm
         ? 'invalid_request'
         : malformedCredentialJson
           ? 'invalid_credential_request'

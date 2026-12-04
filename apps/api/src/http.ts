@@ -1,6 +1,7 @@
 import { isUtf8 } from 'node:buffer';
 
 const TOKEN_CHAR_REGEXP = /^[!#$%&'*+.^_`|~0-9A-Za-z-]$/;
+const MEDIA_TYPE_REGEXP = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+\/[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
 
 function skipHeaderOws(value: string, index: number) {
   while (index < value.length) {
@@ -73,6 +74,14 @@ export function hasValidUtf8Charset(contentType: string): boolean {
     }
   }
   return true;
+}
+
+/** Validate RFC 9110 Content-Type media type and UTF-8/parameterless parameters. */
+export function isValidUtf8ContentType(contentType: string): boolean {
+  const parameterStart = contentType.indexOf(';');
+  const mediaType = (parameterStart === -1 ? contentType : contentType.slice(0, parameterStart))
+    .replace(/^[ \t]+|[ \t]+$/g, '');
+  return MEDIA_TYPE_REGEXP.test(mediaType) && hasValidUtf8Charset(contentType);
 }
 
 function hexNibble(code: number): number {
