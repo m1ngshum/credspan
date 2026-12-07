@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { readFileSync } from 'node:fs';
-import { checkEnv, checkWorkflow, checkPngHeader, checkOperatorMetadata } from './check-foundation.mjs';
+import { checkActionPins, checkEnv, checkWorkflow, checkPngHeader, checkOperatorMetadata } from './check-foundation.mjs';
 
 test('privacy checks reject common operator metadata without recording actual values', () => {
   for (const text of ['operator@' + 'gmail.com', 'https://' + 'a'.repeat(20) + '.supabase.co', 'credspan_owner.' + 'a'.repeat(20), 'zone_id: `' + 'a'.repeat(32) + '`', '--site ' + 'a'.repeat(8) + ('-' + 'a'.repeat(4)).repeat(3) + '-' + 'a'.repeat(12)]) assert.throws(() => checkOperatorMetadata(text));
@@ -40,4 +40,10 @@ test('private signing workflow stays manual, isolated and read-only', async () =
   assert.throws(() => checkPrivateArtifactWorkflow(text.replace('workflow_dispatch:', 'pull_request:')));
   assert.throws(() => checkPrivateArtifactWorkflow(text.replace('contents: read', 'contents: write')));
   assert.throws(() => checkPrivateArtifactWorkflow(text.replace('secrets.COSIGN_PASSWORD', 'secrets.UNRELATED_SECRET')));
+});
+
+test('source preview uses immutable actions', () => {
+  const workflow = readFileSync(new URL('../.github/workflows/source-preview.yml', import.meta.url), 'utf8');
+  checkActionPins(workflow);
+  assert.throws(() => checkActionPins(workflow.replace(/actions\/checkout@[a-f0-9]{40}/, 'actions/checkout@main')));
 });
