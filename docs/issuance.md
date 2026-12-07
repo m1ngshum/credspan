@@ -8,7 +8,7 @@ This is a real authenticated issuer surface in the local and private hosted synt
 {"name":"Synthetic Member","memberId":"member-42"}
 ```
 
-`name` is trimmed, nonempty, at most 100 Unicode code points and contains no ASCII control characters. `memberId` is 1–64 ASCII letters/digits/dot/underscore/hyphen, starting with a letter or digit. Unknown fields, caller credential IDs, expiry, issuer selection and holder identities are rejected. Use synthetic data only in this release.
+Use synthetic member data. The [request schema](../packages/sdk/openapi.json) and [issuer validation](../apps/api/src/issuance.ts) define the accepted fields and limits. The server assigns credential identity and expiry.
 
 The response has `id`, the short-lived `offer` URI, a stable server-generated `credentialId` (`urn:uuid:…`), and ISO `expiresAt`. Name/member ID and those server values are persisted together before returning the offer. Redemption signs the exact identifier as `jti`, the exact server expiry as `exp`, and the validated membership attributes, bound to one ES256 holder key. Credentials last one hour from session creation; expiry is rechecked immediately before signing. One offer issues at most one credential. The preauthorized grant expires separately under Credo's short-lived offer policy.
 

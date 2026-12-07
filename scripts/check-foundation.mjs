@@ -17,13 +17,17 @@ export function checkOperatorMetadata(text) {
   assert.doesNotMatch(text, /(?:--site\s+|(?:project|site|team|zone|rule|entrypoint|deployment)[ _-]?id\s*[:=]\s*`?)(?:[a-f0-9]{32}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})\b/i, 'Keep actual provider identifiers private');
 }
 
+export function checkActionPins(text) {
+  for (const match of text.matchAll(/uses:\s*(\S+)/g)) {
+    assert.match(match[1], /^[\w.-]+\/[\w./-]+@[a-f0-9]{40}$/, 'Pin workflow actions to full commit SHAs');
+  }
+}
+
 export function checkWorkflow(text) {
   assert.match(text, /permissions:\n  contents: read\n/);
   assert.match(text, /name: ci\n/);
   assert.doesNotMatch(text, /pull_request_target|secrets\.|write-all|contents: write/);
-  for (const match of text.matchAll(/uses:\s*(\S+)/g)) {
-    assert.match(match[1], /^[\w.-]+\/[\w./-]+@[a-f0-9]{40}$/);
-  }
+  checkActionPins(text);
 }
 
 export function checkPrivateArtifactWorkflow(text) {
@@ -65,6 +69,7 @@ export function checkFoundation() {
   checkWorkflow(read('.github/workflows/ci.yml'));
   checkPrivateArtifactWorkflow(read('.github/workflows/release-artifacts.yml'));
   for (const file of tracked) {
+    if (/^\.github\/workflows\/[^/]+\.ya?ml$/.test(file)) checkActionPins(read(file));
     assert.ok(!/(^|\/)\.env(?:\.|$)/.test(file) || file === '.env.example', `Forbidden environment file: ${file}`);
     assert.ok(!/\.(?:pem|key|p12|pfx)$/i.test(file), `Forbidden key material: ${file}`);
     if (!/\.(?:png|jpg|jpeg|gif|ico)$/i.test(file)) {
