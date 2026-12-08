@@ -1540,6 +1540,131 @@ test('real modified-wallet roundtrip and durable single-attempt verifier', { tim
       await attempt('unknown issuer', unknownCredential.compact.split('~').filter(Boolean), false);
       assert.equal(pexCalls, 0);
     });
+    const createIsolatedWallet = async () => {
+      const { walletId: isolatedWalletId } = await walletPost('/wallet', {});
+      const { keyId: isolatedKeyId } = await walletPost(`/wallet/${isolatedWalletId}/keys/generate`, { backend: 'jwk', keyType: 'secp256r1' });
+      return { walletId: isolatedWalletId as string, keyId: isolatedKeyId as string };
+    };
+    const issueToWallet = async (name: string, memberId: string, targetWalletId: string, targetKeyId: string) => {
+      const response = await post('/api/issuance-sessions', { name, memberId });
+      assert.equal(response.status, 201);
+      const issued = await response.json() as { id: string; offer: string; credentialId: string };
+      const received = await walletPost(`/wallet/${targetWalletId}/credentials/receive`, { offerUrl: issued.offer, keyId: targetKeyId });
+      return { issued, credentialIds: received.credentialIds as string[] };
+    };
+    const createPresentationFlow = async () => {
+      const response = await post('/api/presentation-requests', {});
+      assert.equal(response.status, 201);
+      const flow = await response.json() as { id: string; request: string };
+      const request = await requestData({ ...flow, offer: '', sessionId: flow.id });
+      return { flow, request };
+    };
+    const buildPresentation = async (targetWalletId: string, requestUrl: string, selectedIds: string[]) => {
+      const built = await walletPost(`/wallet/${targetWalletId}/credentials/present/build-vp-token`, {
+        requestUrl,
+        selectedCredentialIds: { membership: selectedIds },
+      });
+      const vp = typeof built.vpToken === 'string' ? JSON.parse(built.vpToken) : built.vpToken;
+      return { vp, compact: vp.membership[0] as string };
+    };
+    const assertPresentationRejected = async (
+      flow: { id: string; request: string },
+      request: Awaited<ReturnType<typeof requestData>>,
+      vpToken: Record<string, unknown>,
+    ) => {
+      const encrypted = await envelope(request, { state: request.state, vp_token: vpToken });
+      const rejected = await submit(request.response_uri, encrypted);
+      assert.equal(rejected.status, 400);
+      assertPrivateHeaders(rejected);
+      assert.deepEqual(await rejected.json(), {
+        error: 'invalid_request',
+        error_description: 'Presentation rejected; request a fresh session',
+      });
+      const resultResponse = await fetch(`${origin}/api/presentation-requests/${flow.id}/result`, { headers: management });
+      assert.equal(resultResponse.status, 200);
+      const rejectedResult = await resultResponse.json() as Record<string, unknown>;
+      assert.equal(rejectedResult.accepted, false);
+      assert.equal('memberId' in rejectedResult, false);
+      assert.equal('credentialId' in rejectedResult, false);
+      assert.equal('verifiedAt' in rejectedResult, false);
+      assert.notEqual((await status(flow.id)).cryptographicState, 'ResponseVerified');
+      assert.equal(await application!.runtime.agent.genericRecords.findById(`credspan:verification-receipt:${flow.id}`), null);
+    };
+    const assertPresentationAccepted = async (
+      targetWalletId: string,
+      selectedIds: string[],
+      expectedMemberId: string,
+      expectedCredentialId: string,
+    ) => {
+      const { flow: controlFlow, request: controlRequest } = await createPresentationFlow();
+      const { vp } = await buildPresentation(targetWalletId, controlFlow.request, selectedIds);
+      const controlEncrypted = await envelope(controlRequest, { state: controlRequest.state, vp_token: vp });
+      const controlCallback = await submit(controlRequest.response_uri, controlEncrypted);
+      assert.equal(controlCallback.status, 200);
+      assertPrivateHeaders(controlCallback);
+      const resultResponse = await fetch(`${origin}/api/presentation-requests/${controlFlow.id}/result`, { headers: management });
+      assert.equal(resultResponse.status, 200);
+      const acceptedResult = await resultResponse.json() as Record<string, unknown>;
+      assert.equal(acceptedResult.accepted, true);
+      assert.equal(acceptedResult.memberId, expectedMemberId);
+      assert.equal(acceptedResult.credentialId, expectedCredentialId);
+    };
+    await t.test('HTTP rejects key-binding JWT signed by wrong holder key', async () => {
+      const holder = await createIsolatedWallet();
+      const { issued, credentialIds: holderCredentials } = await issueToWallet('Wrong KB Key Member', 'wrong-kb-key-member', holder.walletId, holder.keyId);
+      const { flow, request } = await createPresentationFlow();
+      const { compact } = await buildPresentation(holder.walletId, flow.request, holderCredentials);
+      const separator = compact.lastIndexOf('~');
+      assert.ok(separator > 0);
+      const sd = compact.slice(0, separator + 1);
+      const originalKb = decodeJwt(compact.slice(separator + 1));
+      assert.equal(originalKb.aud, request.client_id);
+      assert.equal(originalKb.nonce, request.nonce);
+      assert.equal(originalKb.sd_hash, createHash('sha256').update(sd).digest('base64url'));
+
+      const { privateKey: wrongPrivateKey, publicKey: wrongPublicKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+      const boundHolderCnf = decodeJwt(sd.split('~')[0]).cnf as { jwk: JWK };
+      const wrongPublicJwk = wrongPublicKey.export({ format: 'jwk' });
+      assert.notDeepEqual({ x: wrongPublicJwk.x, y: wrongPublicJwk.y }, { x: boundHolderCnf.jwk.x, y: boundHolderCnf.jwk.y });
+
+      const wrongKb = await new SignJWT({ nonce: originalKb.nonce, sd_hash: originalKb.sd_hash })
+        .setProtectedHeader({ alg: 'ES256', typ: 'kb+jwt' })
+        .setAudience(request.client_id)
+        .setIssuedAt(originalKb.iat as number)
+        .sign(wrongPrivateKey);
+      await assertPresentationRejected(flow, request, { membership: [sd + wrongKb] });
+      await assertPresentationAccepted(holder.walletId, holderCredentials, 'wrong-kb-key-member', issued.credentialId);
+    });
+    await t.test('HTTP rejects presentation with wrong sd_hash', async () => {
+      const holder = await createIsolatedWallet();
+      const firstIssuance = await issueToWallet('Wrong SD Hash One', 'wrong-sd-hash-1', holder.walletId, holder.keyId);
+      const secondIssuance = await issueToWallet('Wrong SD Hash Two', 'wrong-sd-hash-2', holder.walletId, holder.keyId);
+      const { flow, request } = await createPresentationFlow();
+
+      const firstBuilt = await buildPresentation(holder.walletId, flow.request, firstIssuance.credentialIds);
+      const secondBuilt = await buildPresentation(holder.walletId, flow.request, secondIssuance.credentialIds);
+      const splitFirst = firstBuilt.compact.lastIndexOf('~');
+      const splitSecond = secondBuilt.compact.lastIndexOf('~');
+      assert.ok(splitFirst > 0 && splitSecond > 0);
+
+      const sdFirst = firstBuilt.compact.slice(0, splitFirst + 1);
+      const kbFirstRaw = firstBuilt.compact.slice(splitFirst + 1);
+      const sdSecond = secondBuilt.compact.slice(0, splitSecond + 1);
+      const kbSecondRaw = secondBuilt.compact.slice(splitSecond + 1);
+
+      // Both credentials share the same holder cnf.jwk; only sd_hash differs across the two SD-JWTs.
+      assert.deepEqual(decodeJwt(sdSecond.split('~')[0]).cnf, decodeJwt(sdFirst.split('~')[0]).cnf);
+      const kbFirst = decodeJwt(kbFirstRaw);
+      const kbSecond = decodeJwt(kbSecondRaw);
+      assert.equal(kbFirst.aud, request.client_id);
+      assert.equal(kbFirst.nonce, request.nonce);
+      assert.equal(kbFirst.sd_hash, createHash('sha256').update(sdFirst).digest('base64url'));
+      assert.equal(kbSecond.sd_hash, createHash('sha256').update(sdSecond).digest('base64url'));
+      assert.notEqual(kbFirst.sd_hash, kbSecond.sd_hash);
+
+      await assertPresentationRejected(flow, request, { membership: [sdSecond + kbFirstRaw] });
+      await assertPresentationAccepted(holder.walletId, secondIssuance.credentialIds, 'wrong-sd-hash-2', secondIssuance.issued.credentialId);
+    });
     await t.test('presentation API verifies signed status, refreshes historical receipts, and revokes idempotently', async () => {
       const issuedResponse = await post('/api/issuance-sessions', { name: 'Status Member', memberId: 'status-member' });
       assert.equal(issuedResponse.status, 201); const issued = await issuedResponse.json();
