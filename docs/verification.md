@@ -29,12 +29,12 @@ The implemented wire behavior is pinned by Credo 0.7.5, `@owf/token-status-list`
 
 Eager JSON and URL-encoded body parsing is limited to `POST /api/*` routes, so `GET /api/*`, `/status-lists/:cohort`, and `/verifier/{verifierId}/*` entity guards run before any body parsing regardless of unexpected `Content-Type` or malformed payloads. Mount-root (`/verifier`, `/verifier/`) and empty-segment (`/verifier//...`) requests are likewise rejected with `404` (`unknown_verifier`), `Cache-Control: no-store`, and `Referrer-Policy: no-referrer` before reaching Credo's router, and the 32 KiB body shield also covers the `/verifier` base mount (`413` `invalid_body` above 32 KiB). Active `/verifier/{verifierId}/*` requests reaching Credo's router (including `GET /verifier/{verifierId}/authorization-requests/:id` and arbitrary subpaths) discard unexpected request bodies up to 32 KiB (`413` `invalid_body` above 32 KiB) so Credo's internal parsers never fail before `verifierId` context setup and trigger `500` errors.
 
-References checked on **2026-12-01**.
+References checked on **2026-12-08**.
 
 | Reference | Published/current edition and supported boundary |
 | --- | --- |
 | SD-JWT | [RFC 9901](https://www.rfc-editor.org/rfc/rfc9901.html), a published standard; issuer signature, disclosure processing and required key binding are exercised for this lane. |
-| SD-JWT VC | [Draft 28](https://www.ietf.org/archive/id/draft-ietf-oauth-sd-jwt-vc-28.html), dated 2026-11-30, is an Internet-Draft in IESG evaluation. [Datatracker](https://datatracker.ietf.org/doc/draft-ietf-oauth-sd-jwt-vc/) |
+| SD-JWT VC | [Draft 28](https://www.ietf.org/archive/id/draft-ietf-oauth-sd-jwt-vc-28.html), dated 2026-11-30, is an Internet-Draft in the RFC Editor queue (`RFC Ed Queue`). [Datatracker](https://datatracker.ietf.org/doc/draft-ietf-oauth-sd-jwt-vc/) |
 | JWT Token Status List | [Draft 21](https://www.ietf.org/archive/id/draft-ietf-oauth-status-list-21.html), dated 2026-06-21, is an Internet-Draft in the RFC Editor queue. The qualified scope is the signed JWT and one-bit local status policy. [Datatracker](https://datatracker.ietf.org/doc/draft-ietf-oauth-status-list/) |
 
 SD-JWT VC draft 28 §§2.2.2.2 and 5.4 distinguish issuer-asserted types from metadata inheritance. The signed `vct` and `aka_vcts` assert credential types, while `extends` controls inheritance of Type Metadata. The preview requires the exact signed `vct` `urn:credspan:sandbox-membership` from a configured trusted issuer. HTTP integration tests accept that value and reject a different `vct` that carries the expected value only in `aka_vcts`. [Type inheritance in draft 28](https://www.ietf.org/archive/id/draft-ietf-oauth-sd-jwt-vc-28.html#section-5.4)
