@@ -68,10 +68,10 @@ test('unmodified walt.id 1.3.1 wallet and verifier2 qualification against Credsp
   await mkdir(verifierConfig, { mode: 0o755 });
 
   const apiPort = await freePort();
-  const verifierPort = await freePort();
   const pgPassword = randomBytes(24).toString('hex');
   const apiKey = randomBytes(32).toString('hex');
   const walletVolume = `${label}-wallet-data`;
+  const networkName = `${label}-net`;
   let application: Awaited<ReturnType<typeof createApplication>> | undefined;
 
   try {
@@ -83,16 +83,17 @@ test('unmodified walt.id 1.3.1 wallet and verifier2 qualification against Credsp
     await writeFile(join(walletConfig, 'web.conf'), 'webHost = "0.0.0.0"\nwebPort = 7006\n');
     await writeFile(join(walletConfig, 'wallet2-persistence.conf'), 'jdbcUrl = "jdbc:sqlite:data/wallet2.db"\ndriverClassName = "org.sqlite.JDBC"\n');
     await writeFile(join(walletConfig, 'wallet-service.conf'), 'publicBaseUrl = "http://localhost:7006"\n');
-    await writeFile(join(walletConfig, 'network-fetch-guard.conf'), 'allowLoopback = false\nallowPrivateNetworks = false\ntrustedHostSuffixes = ["host.docker.internal"]\n');
+    await writeFile(join(walletConfig, 'network-fetch-guard.conf'), 'allowLoopback = false\nallowPrivateNetworks = false\ntrustedHostSuffixes = ["host.docker.internal", "verifier.internal"]\n');
 
     await writeFile(join(verifierConfig, '_features.conf'), 'enabledFeatures = []\ndisabledFeatures = []\n');
     await writeFile(join(verifierConfig, 'web.conf'), 'webHost = "0.0.0.0"\nwebPort = 7004\n');
     await writeFile(
       join(verifierConfig, 'verifier-service.conf'),
-      `clientMetadata: { client_name: "Verifier2" }\nurlPrefix: "http://host.docker.internal:${verifierPort}/verification-session"\nurlHost: "openid4vp://authorize"\n`,
+      'clientMetadata: { client_name: "Verifier2" }\nurlPrefix: "http://verifier.internal:7004/verification-session"\nurlHost: "openid4vp://authorize"\n',
     );
     await writeFile(join(verifierConfig, 'network-fetch-guard.conf'), 'allowLoopback = false\nallowPrivateNetworks = false\ntrustedHostSuffixes = ["host.docker.internal"]\n');
 
+    await docker('network', 'create', networkName);
     await docker('run', '-d', '--name', `${label}-pg`, '-p', '127.0.0.1::5432', '-e', `POSTGRES_PASSWORD=${pgPassword}`, '-e', 'POSTGRES_USER=credspan', PG);
     const pgPort = (await docker('port', `${label}-pg`, '5432/tcp')).split(':').at(-1)!;
     await waitFor(async () => (await docker('exec', `${label}-pg`, 'pg_isready', '-U', 'credspan')).includes('accepting'));
@@ -104,6 +105,8 @@ test('unmodified walt.id 1.3.1 wallet and verifier2 qualification against Credsp
         '-d',
         '--name',
         `${label}-wallet`,
+        '--network',
+        networkName,
         '-p',
         `127.0.0.1:${port}:7006`,
         '--add-host',
@@ -124,14 +127,19 @@ test('unmodified walt.id 1.3.1 wallet and verifier2 qualification against Credsp
       '-d',
       '--name',
       `${label}-verifier`,
+      '--network',
+      networkName,
+      '--network-alias',
+      'verifier.internal',
       '-p',
-      `127.0.0.1:${verifierPort}:7004`,
+      '127.0.0.1::7004',
       '--add-host',
       'host.docker.internal:host-gateway',
       '--mount',
       `type=bind,source=${verifierConfig},target=/waltid-verifier-api2/config,readonly`,
       VERIFIER_131,
     );
+    const verifierPort = (await docker('port', `${label}-verifier`, '7004/tcp')).split(':').at(-1)!;
     const verifierOrigin = `http://127.0.0.1:${verifierPort}`;
     await waitFor(async () => (await fetch(`${verifierOrigin}/livez`)).ok);
 
@@ -448,6 +456,7 @@ test('unmodified walt.id 1.3.1 wallet and verifier2 qualification against Credsp
     if (application) await application.close();
     await docker('rm', '-f', '-v', `${label}-wallet`, `${label}-verifier`, `${label}-pg`).catch(() => {});
     await docker('volume', 'rm', walletVolume).catch(() => {});
+    await docker('network', 'rm', networkName).catch(() => {});
     await rm(directory, { recursive: true, force: true });
   }
 });
