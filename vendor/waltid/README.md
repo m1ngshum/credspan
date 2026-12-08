@@ -1,6 +1,6 @@
 # Modified wallet interoperability peer
 
-The compatibility lane uses **modified** walt.id Wallet API v2 1.2.1, upstream source [cf3c836cc78a9e64b2fd87933527327972e014da](https://github.com/walt-id/waltid-identity/tree/cf3c836cc78a9e64b2fd87933527327972e014da). This is not a claim that the unmodified image interoperates with this profile.
+The compatibility lane uses **modified** walt.id Wallet API v2 1.2.1, upstream source [cf3c836cc78a9e64b2fd87933527327972e014da](https://github.com/walt-id/waltid-identity/tree/cf3c836cc78a9e64b2fd87933527327972e014da). This is not a claim that the unmodified 1.2.1 image interoperates with this profile. Unmodified walt.id `1.3.1` wallet and verifier qualification is documented separately in [compatibility evidence](../../docs/compatibility.md#unmodified-waltid-131-qualification), while this `1.2.1` modified peer remains retained for regression and hosted Access/dependency gating.
 
 [The patch](preauthorized-only.patch) implements the OID4VCI 1.0 final §12.2 exception allowing preauthorized-only authorization servers to omit `response_types_supported`. Explicit empty arrays and absent/default/code/implicit/mixed/malformed grants remain rejected. Client-attestation challenge metadata remains allowed. Model construction and JSON roundtripping are tested. The issuer advertises only the actual preauthorized grant; it removes unconfigured code, PAR and PKCE metadata.
 
