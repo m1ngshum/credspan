@@ -1,8 +1,8 @@
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
-import { open, unlink, mkdtemp, rm, chmod } from 'node:fs/promises';
+import { open, unlink, mkdtemp, rm, chmod, link } from 'node:fs/promises';
 import { pipeline } from 'node:stream/promises';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 const MAGIC = Buffer.from('CRDSPN01');
 const keyCheck = key => { if (!Buffer.isBuffer(key) || key.length !== 32) throw Error('Backup key must be 32 random bytes'); };
@@ -41,19 +41,29 @@ export async function withVerifiedBackup(source, key, restore) {
 }
 
 export async function encryptProcessBackup(child, key, destination) {
+  const closed = new Promise(resolve => child.once('close', resolve));
   const completed = new Promise((resolve, reject) => {
     child.once('error', reject);
     child.once('close', code => code === 0 ? resolve() : reject(Error('Database export failed')));
   });
-  let created = false;
-  const encrypted = encryptBackup(child.stdout, key, destination).then(() => { created = true; });
-  try { await Promise.all([encrypted, completed]); }
-  catch {
+  let stagingDirectory;
+  const encrypted = mkdtemp(join(dirname(destination), '.credspan-backup-')).then(async directory => {
+    stagingDirectory = directory;
+    const archive = join(directory, 'archive.enc');
+    await encryptBackup(child.stdout, key, archive);
+    return archive;
+  });
+  try {
+    const [archive] = await Promise.all([encrypted, completed]);
+    // Publish the completed archive atomically without replacing an existing destination.
+    await link(archive, destination);
+  } catch {
     child.kill('SIGTERM'); child.stdout.destroy();
     const timer = setTimeout(() => child.kill('SIGKILL'), 1000); timer.unref();
-    try { await Promise.allSettled([encrypted, completed]); } finally { clearTimeout(timer); }
-    if (created) await unlink(destination).catch(error => { if (error.code !== 'ENOENT') throw error; });
-    throw Error('Database export failed; incomplete backup removed');
+    try { await Promise.allSettled([encrypted, completed, closed]); } finally { clearTimeout(timer); }
+    throw Error('Database export failed before backup publication');
+  } finally {
+    if (stagingDirectory) await rm(stagingDirectory, { recursive: true, force: true });
   }
 }
 
