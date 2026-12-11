@@ -20,6 +20,8 @@ node ops/local.mjs up ./ops/local-state --apply
 
 `build.mjs` requires clean committed source and records its exact revision on the image. `--interim` explicitly permits dirty-tree experiments; those images are not release evidence. Init resolves the development image and modified peer tags to immutable local image IDs. PostgreSQL, Node and Caddy use pinned upstream digests. No image is pushed. Init creates a private state directory, random synthetic secrets and an external control directory. Existing Compose resources or private volumes with a different deployment ownership marker are rejected. Keep `project.json`; names alone do not establish ownership.
 
+Init requires both wallet patch labels and an exact OS package label matching the local build pins in `ops/images.json`. If preflight rejects a cached peer, rebuild it with `node vendor/waltid/build-peer.mjs`. Existing projects retain the wallet image ID recorded at initialization.
+
 Commands default to a nonmutating plan; only `--apply` changes state. `check`/`render` inspect an existing project. Open `http://127.0.0.1:8080/console/` and enter the private management key from the state directory. Keep capabilities and secrets out of shell history, screenshots and logs. Canonical protocol URLs use `http://host.docker.internal:8080`; the Compose edge owns that exact network DNS alias. The independent wallet dereferences the unchanged URL. Browser access uses loopback, with exact allowed Host/Origin checks; arbitrary names/origins are denied. Missing Origin remains valid for wallet clients.
 
 ## Native provisioning, permissions and upgrades

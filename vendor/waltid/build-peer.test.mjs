@@ -44,7 +44,10 @@ test('actual peer builder consumes qualified distribution on warm path, rebuilds
     }
     if (stage === 'image-build') {
       const dockerfile = await readFile(join(args.at(-1), 'Dockerfile'), 'utf8');
-      assert.deepEqual(readGlibcPins(dockerfile), glibcPins, 'local peer glibc pins');
+      const packages = dockerfile.match(/install -y --no-install-recommends (.+?) &&/)?.[1];
+      assert.ok(packages);
+      assert.deepEqual(readGlibcPins(packages), glibcPins, 'local peer glibc pins');
+      assert.ok(dockerfile.split('\n').includes(`LABEL credspan.os.packages="${packages}"`));
       assert.equal(await readFile(join(args.at(-1), 'runtime/waltid-openid4vci-jvm-1.2.1.jar'), 'utf8'), 'synthetic-tested-jar');
       assert.equal(await readFile(join(args.at(-1), 'classpath'), 'utf8'), '/app/libs/waltid-wallet-api2-1.2.1.jar:/app/libs/waltid-openid4vci-jvm-1.2.1.jar\n');
     }

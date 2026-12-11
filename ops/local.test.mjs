@@ -38,23 +38,39 @@ test('internal deployment UUID rejects invalid format/version before any mutatio
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
 
-test('initialization rejects historical wallet peers before creating secrets or volumes', async () => {
-  const { mkdtemp, writeFile, access, rm } = await import('node:fs/promises'); const { tmpdir } = await import('node:os'); const { join } = await import('node:path');
+test('wallet preflight requires current patch and OS package labels before initialization writes', async () => {
+  const { mkdtemp, readFile, writeFile, access, rm } = await import('node:fs/promises'); const { tmpdir } = await import('node:os'); const { join } = await import('node:path');
   const directory = await mkdtemp(join(tmpdir(), 'credspan-old-peer-'));
   try {
     await writeFile(join(directory, 'docker'), `#!${process.execPath}
 const args = process.argv.slice(4);
 if (args[0] === 'ps' || (['volume', 'network'].includes(args[0]) && args[1] === 'ls')) process.exit(0);
-if (args[0] !== 'image' || args[1] !== 'inspect') process.exit(9);
-const format = args.at(-1);
-console.log(format === '{{.Id}}' ? 'sha256:' + 'a'.repeat(64) : format.includes('probe.patch') ? 'ed059fd9f91f8b371c2c35839ed5a350185ebea16d346054d286db83e05e73aa' : process.env.PEER_DEPENDENCY_PATCH);
+if (args[0] !== 'image' || args[1] !== 'inspect' || args.at(-1) !== '{{json .}}') process.exit(9);
+console.log(JSON.stringify({ Id: 'sha256:' + 'a'.repeat(64), Config: { Labels: JSON.parse(process.env.PEER_LABELS) } }));
 `, { mode: 0o700 });
-    for (const [index, peerPatch] of ['', 'outdated-dependency-patch'].entries()) {
+    const { walletPackages } = JSON.parse(await readFile(new URL('./images.json', import.meta.url), 'utf8'));
+    const labels = {
+      'credspan.probe.patch.sha256': 'ed059fd9f91f8b371c2c35839ed5a350185ebea16d346054d286db83e05e73aa',
+      'credspan.dependencies.patch.sha256': '32cb0096a32693e17674038caa316605822c4b879e9cf5fad41008ea50b33041',
+      'credspan.os.packages': walletPackages,
+    };
+    const run = (script, peerLabels) => execFileSync(process.execPath, ['--input-type=module', '-e', script], {
+      cwd: new URL('..', import.meta.url),
+      env: { ...process.env, PATH: directory + ':' + process.env.PATH, DOCKER_HOST: 'unix:///fixture/docker.sock', PEER_LABELS: JSON.stringify(peerLabels) },
+      encoding: 'utf8',
+    }).trim();
+    const cases = [
+      { 'credspan.os.packages': undefined },
+      { 'credspan.os.packages': walletPackages.replace(/\blibc6=\S+/, 'libc6=2.43-2ubuntu2.7') },
+      { 'credspan.dependencies.patch.sha256': undefined },
+      { 'credspan.dependencies.patch.sha256': 'outdated-dependency-patch' },
+    ];
+    for (const [index, overrides] of cases.entries()) {
       const target = join(directory, 'project-' + index);
       const script = `import {init} from './ops/local.mjs';try { await init(${JSON.stringify(target)}, {image:'sha256:'+'a'.repeat(64)}); } catch(error) { console.log(error.message); }`;
-      const result = execFileSync(process.execPath, ['--input-type=module', '-e', script], { cwd: new URL('..', import.meta.url), env: { ...process.env, PATH: directory + ':' + process.env.PATH, DOCKER_HOST: 'unix:///fixture/docker.sock', PEER_DEPENDENCY_PATCH: peerPatch }, encoding: 'utf8' });
-      assert.equal(result.trim(), 'Unqualified wallet peer');
-      await assert.rejects(access(join(target, 'secrets')));
+      assert.match(run(script, { ...labels, ...overrides }), /^Unqualified wallet peer/);
+      await assert.rejects(access(target), { code: 'ENOENT' });
     }
+    assert.equal(run("import {qualifiedWalletImage} from './ops/local.mjs';console.log(qualifiedWalletImage())", labels), 'sha256:' + 'a'.repeat(64));
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
