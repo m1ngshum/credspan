@@ -21,6 +21,10 @@ test('peer key qualifies exact source, patch, build scripts, JDK, Gradle, base a
 test('actual peer builder consumes qualified distribution on warm path, rebuilds corruption and changed inputs', async () => {
   const cacheDirectory = await mkdtemp(join(tmpdir(), 'credspan-peer-cache-test-')), directories = [], stages = [];
   const orderedClasspath = 'CLASSPATH=$APP_HOME/lib/waltid-wallet-api2-1.2.1.jar:$APP_HOME/lib/waltid-openid4vci-jvm-1.2.1.jar\n';
+  const glibcPins = ['libc6', 'libc-bin', 'libc-gconv-modules-extra', 'locales'].map(name => `${name}=2.43-2ubuntu2.8`);
+  const hostedDockerfile = await readFile(new URL('../../ops/hosted/Wallet.Dockerfile', import.meta.url), 'utf8');
+  const readGlibcPins = dockerfile => dockerfile.match(/\b(?:libc6|libc-bin|libc-gconv-modules-extra|locales)=[^\s]+/g);
+  assert.deepEqual(readGlibcPins(hostedDockerfile), glibcPins, 'hosted wallet glibc pins');
   let launcher = orderedClasspath;
   // Command stand-in tests orchestration only; it does not claim real JVM/Docker qualification.
   const run = async (stage, name, args, { cwd }) => {
@@ -39,6 +43,8 @@ test('actual peer builder consumes qualified distribution on warm path, rebuilds
       await writeFile(join(libs, 'waltid-openid4vci-jvm-1.2.1.jar'), 'synthetic-tested-jar');
     }
     if (stage === 'image-build') {
+      const dockerfile = await readFile(join(args.at(-1), 'Dockerfile'), 'utf8');
+      assert.deepEqual(readGlibcPins(dockerfile), glibcPins, 'local peer glibc pins');
       assert.equal(await readFile(join(args.at(-1), 'runtime/waltid-openid4vci-jvm-1.2.1.jar'), 'utf8'), 'synthetic-tested-jar');
       assert.equal(await readFile(join(args.at(-1), 'classpath'), 'utf8'), '/app/libs/waltid-wallet-api2-1.2.1.jar:/app/libs/waltid-openid4vci-jvm-1.2.1.jar\n');
     }
