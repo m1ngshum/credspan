@@ -1,14 +1,6 @@
 # Running the local synthetic lane
 
-Use the exact Node/pnpm versions from the root README and the [bounded local operations helper](operations.md). It generates independent synthetic management/store/database secrets, explicitly provisions native Askar once, then runs the API as a nonowner runtime role behind a loopback edge. Keep real subject data and keys out of this environment.
-
-```sh
-node vendor/waltid/build-peer.mjs
-node ops/build.mjs
-node ops/local.mjs init ./ops/local-state --apply
-node ops/local.mjs provision ./ops/local-state --apply
-node ops/local.mjs up ./ops/local-state --apply
-```
+Use the exact Node/pnpm versions from the root README. From the repository root, follow [Build, check and explicitly apply](operations.md#build-check-and-explicitly-apply) through `up`, starting with the frozen workspace install. The helper generates independent synthetic management/store/database secrets, explicitly provisions native Askar once, then runs the API as a nonowner runtime role behind a loopback edge. Keep real subject data and keys out of this environment.
 
 To run the synthetic SDK walkthrough, [start the optional Compose wallet and run the example](developer-experience.md#from-the-local-compose-sandbox).
 
@@ -16,9 +8,12 @@ The canonical protocol URL and external generation are persisted boundaries. Do 
 
 `POST /api/roundtrips` with exactly `{}` and `Authorization: Bearer <management-key>` returns a synthetic credential offer, a fixed final OID4VP/DCQL request URI, and an opaque verification-session ID. `GET /api/roundtrips/{id}` requires the same management key and returns cryptographic state/version only for sessions belonging to the configured active verifier; unknown sessions and sessions outside the active verifier return 404, and unavailable storage returns a sanitized 503. Treat returned offer/request URLs as short-lived capabilities. No caller-supplied subjects, query profiles, draft versions or credential formats are accepted. API creation is unbounded at this stage; expose it only locally and discard the sandbox store when finished.
 
-Protocol `/issuer` and `/verifier` endpoints are public to the holder and authenticate through the credential protocol, rather than using the management key. The compatibility route uses synthetic membership claims; [the real issuance API](issuance.md) accepts bounded membership attributes with server-controlled ID/expiry, bound to one ES256 holder key. The verifier trusts only this store's local issuer DID and requests `memberId` without the name. Use the [authenticated presentation result API](verification.md) for current acceptance; the compatibility route's raw cryptographic state is not an acceptance decision. The complete external holder demonstration is automated:
+Protocol `/issuer` and `/verifier` endpoints are public to the holder and authenticate through the credential protocol, rather than using the management key. The compatibility route uses synthetic membership claims; [the real issuance API](issuance.md) accepts bounded membership attributes with server-controlled ID/expiry, bound to one ES256 holder key. The verifier trusts only this store's local issuer DID and requests `memberId` without the name. Use the [authenticated presentation result API](verification.md) for current acceptance; the compatibility route's raw cryptographic state is not an acceptance decision.
+
+Run the automated holder demonstration from the repository root. It starts its own services.
 
 ```sh
+pnpm install --frozen-lockfile
 node vendor/waltid/build-peer.mjs
 pnpm test:integration
 ```
