@@ -194,13 +194,23 @@ networks:
     labels: {credspan.deployment: ${project.deploymentId}}
 `.replace(/(services:[\s\S]*?)(?=^secrets:)/m, services => services.replace(/^  (postgres|api|maintenance|init|edge|wallet):\n/gm, match => match + `    labels: {credspan.deployment: ${project.deploymentId}}\n`));
 }
+export function qualifiedWalletImage() {
+  const peer = JSON.parse(docker(['image', 'inspect', images.wallet, '--format', '{{json .}}']));
+  const labels = peer.Config.Labels;
+  if (!/^sha256:[a-f0-9]{64}$/.test(peer.Id) ||
+      labels?.['credspan.probe.patch.sha256'] !== 'ed059fd9f91f8b371c2c35839ed5a350185ebea16d346054d286db83e05e73aa' ||
+      labels?.['credspan.dependencies.patch.sha256'] !== '32cb0096a32693e17674038caa316605822c4b879e9cf5fad41008ea50b33041' ||
+      !images.walletPackages || labels?.['credspan.os.packages'] !== images.walletPackages) {
+    throw Error('Unqualified wallet peer; rebuild with node vendor/waltid/build-peer.mjs');
+  }
+  return peer.Id;
+}
 export async function init(directory, { name = 'credspan-local', port = 8080, image, controlDirectory, deploymentId = randomUUID() } = {}) {
   const user = userInfo();
   if (!/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(deploymentId) || !/^credspan-[a-z0-9-]{1,31}$/.test(name) || !Number.isInteger(port) || port < 1024 || port > 65535 || !/^sha256:[a-f0-9]{64}$/.test(image) || user.uid === 0) throw Error('Invalid local target');
   assertOwnership({ name, deploymentId: 'new-deployment-must-have-no-existing-resources' });
+  const walletImage = qualifiedWalletImage();
   directory = resolve(directory); await mkdir(directory, { mode: 0o700 }); await chmod(directory, 0o700);
-  const walletImage = docker(['image', 'inspect', images.wallet, '--format', '{{.Id}}']);
-  if (docker(['image', 'inspect', walletImage, '--format', '{{index .Config.Labels "credspan.probe.patch.sha256"}}']) !== 'ed059fd9f91f8b371c2c35839ed5a350185ebea16d346054d286db83e05e73aa' || docker(['image', 'inspect', walletImage, '--format', '{{index .Config.Labels "credspan.dependencies.patch.sha256"}}']) !== '32cb0096a32693e17674038caa316605822c4b879e9cf5fad41008ea50b33041') throw Error('Unqualified wallet peer');
   const project = { deploymentId, walletImage, version: 1, directory, name, port, image, uid: user.uid, gid: user.gid, controlDirectory: controlDirectory ? resolve(controlDirectory) : join(directory, 'control'), storeId: name.replaceAll('-', '_').slice(0, 40) };
   await mkdir(join(directory, 'secrets'), { mode: 0o700 });
   for (const name of ['admin_password', 'owner_password', 'runtime_password', 'management_key', 'store_key', 'backup_key']) await writeFile(join(directory, 'secrets', name), randomBytes(32).toString('hex') + '\n', { flag: 'wx', mode: 0o600 });

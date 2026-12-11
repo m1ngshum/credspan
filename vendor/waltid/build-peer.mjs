@@ -6,6 +6,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { buildCommand } from './build-command.mjs';
+import images from '../../ops/images.json' with { type: 'json' };
 const source = 'cf3c836cc78a9e64b2fd87933527327972e014da';
 const dependencyPatchHash = '32cb0096a32693e17674038caa316605822c4b879e9cf5fad41008ea50b33041';
 const patchHash = 'ed059fd9f91f8b371c2c35839ed5a350185ebea16d346054d286db83e05e73aa';
@@ -94,9 +95,17 @@ export async function buildPeer({ cacheDirectory = process.env.CREDSPAN_PEER_CAC
   }
   console.log(`Peer JVM qualification: ${cached ? 'verified cache' : 'fresh tests/build'} (${inputs.arch})`);
   await copyFile(join(runtime, 'classpath'), join(context, 'classpath'));
-  await writeFile(join(context, 'Dockerfile'), `FROM ${base}\nLABEL org.opencontainers.image.title="Credspan modified walt.id Wallet API v2 1.2.1 sandbox peer"\nLABEL org.opencontainers.image.revision="${source}"\nLABEL credspan.probe.patch.sha256="${patchHash}" credspan.dependencies.patch.sha256="${dependencyPatchHash}"\nRUN sed -i 's|http://|https://|g' /etc/apt/sources.list.d/ubuntu.sources && apt-get -o Acquire::Retries=0 update && apt-get -o Acquire::Retries=0 install -y --no-install-recommends apt=3.2.1ubuntu0.1 libapt-pkg7.0=3.2.1ubuntu0.1 libc6=2.43-2ubuntu2.8 libc-bin=2.43-2ubuntu2.8 libc-gconv-modules-extra=2.43-2ubuntu2.8 locales=2.43-2ubuntu2.8 libpcre2-8-0=10.46-1ubuntu0.1 perl-base=5.40.1-7ubuntu0.5 && rm -rf /var/lib/apt/lists/* /app /usr/bin/pebble && mkdir -p /app/libs\nCOPY runtime/ /app/libs/\nCOPY classpath /app/jib-classpath-file\n`);
-  await command('image-build', 'docker', ['build', '--platform', dockerPlatform, '-t', 'credspan-wallet-peer:1.2.1-preauth', '-f', join(context, 'Dockerfile'), context]);
-  console.log(await command('image-inspect', 'docker', ['image', 'inspect', 'credspan-wallet-peer:1.2.1-preauth', '--format', '{{.Id}}']));
+  await writeFile(join(context, 'Dockerfile'), `FROM ${base}
+LABEL org.opencontainers.image.title="Credspan modified walt.id Wallet API v2 1.2.1 sandbox peer"
+LABEL org.opencontainers.image.revision="${source}"
+LABEL credspan.probe.patch.sha256="${patchHash}" credspan.dependencies.patch.sha256="${dependencyPatchHash}"
+RUN sed -i 's|http://|https://|g' /etc/apt/sources.list.d/ubuntu.sources && apt-get -o Acquire::Retries=0 update && apt-get -o Acquire::Retries=0 install -y --no-install-recommends ${images.walletPackages} && rm -rf /var/lib/apt/lists/* /app /usr/bin/pebble && mkdir -p /app/libs
+LABEL credspan.os.packages="${images.walletPackages}"
+COPY runtime/ /app/libs/
+COPY classpath /app/jib-classpath-file
+`);
+  await command('image-build', 'docker', ['build', '--platform', dockerPlatform, '-t', images.wallet, '-f', join(context, 'Dockerfile'), context]);
+  console.log(await command('image-inspect', 'docker', ['image', 'inspect', images.wallet, '--format', '{{.Id}}']));
   console.log('Built local modified peer; no image was published. Remove the printed temporary build directory when its logs are no longer needed.');
 
   return { cached, directory };
