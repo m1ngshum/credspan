@@ -611,6 +611,8 @@ test('management Bearer guard runs after host, origin, and maintenance checks an
     for (const [contentType, body] of [
       ['application/json', '{'],
       ['application/json; charset=iso-8859-1', '{}'],
+      ['application/json', Buffer.concat([Buffer.from('{"name":"'), Buffer.from([0xff]), Buffer.from('"}')])],
+      ['application/json; charset=utf-16le', Buffer.from('{}', 'utf16le')],
     ] as const) {
       const badBody = await fetch(`${origin}/api/presentation-requests`, {
         method: 'POST',
@@ -637,7 +639,15 @@ test('management Bearer guard runs after host, origin, and maintenance checks an
     });
     assert.equal(validRequest.status, 200);
     assert.deepEqual(await validRequest.json(), { ok: true, body: {} });
-    assert.equal(apiCalls, 1);
+
+    const utf8Request = await fetch(`${origin}/api/presentation-requests`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'content-type': 'application/json; charset=UTF-8' },
+      body: '\uFEFF{"name":"Müller"}',
+    });
+    assert.equal(utf8Request.status, 200);
+    assert.deepEqual(await utf8Request.json(), { ok: true, body: { name: 'Müller' } });
+    assert.equal(apiCalls, 2);
 
     // Issuance credential and token endpoints still parse bodies without management auth.
     const badCredential = await fetch(`${origin}/issuer/active/credential`, {
