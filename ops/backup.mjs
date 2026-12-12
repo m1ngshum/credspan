@@ -5,6 +5,7 @@ import { PassThrough } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
+const MAX_ARCHIVE_BYTES = 10 * 1024 ** 3;
 const MAGIC = Buffer.from('CRDSPN01');
 const keyCheck = key => { if (!Buffer.isBuffer(key) || key.length !== 32) throw Error('Backup key must be 32 random bytes'); };
 export async function encryptBackup(input, key, destination) {
@@ -19,7 +20,9 @@ export async function encryptBackup(input, key, destination) {
     await pipeline(input, cipher, createWriteStream(destination, { fd: file.fd, autoClose: false, start: header.length }));
     const size = (await file.stat()).size;
     if (size === header.length) throw Error('Empty backup');
-    if ((await file.write(cipher.getAuthTag(), 0, 16, size)).bytesWritten !== 16) throw Error('Incomplete backup authentication tag'); await file.sync();
+    const tag = cipher.getAuthTag();
+    if (size + tag.length > MAX_ARCHIVE_BYTES) throw Error('Invalid backup size');
+    if ((await file.write(tag, 0, tag.length, size)).bytesWritten !== tag.length) throw Error('Incomplete backup authentication tag'); await file.sync();
   } catch (error) { await unlink(destination).catch(() => {}); throw error; }
   finally { await file.close(); }
 }
@@ -29,7 +32,7 @@ export async function withVerifiedBackup(source, key, restore) {
   let directory, plaintext, restored = false;
   try {
     const info = await encrypted.stat();
-    if (!info.isFile() || info.size < 36 || info.size > 10 * 1024 ** 3) throw Error('Invalid backup size');
+    if (!info.isFile() || info.size < 36 || info.size > MAX_ARCHIVE_BYTES) throw Error('Invalid backup size');
     directory = await mkdtemp(join(tmpdir(), 'credspan-verified-backup-'));
     await chmod(directory, 0o700);
     const path = join(directory, 'archive.dump');
