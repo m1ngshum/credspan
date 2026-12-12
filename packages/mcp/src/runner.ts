@@ -18,6 +18,7 @@ async function post(base: string, path: string, body: unknown, key?: string) {
 try {
   assert.ok(['membership-roundtrip', 'revocation'].includes(scenario));
   const { init, provision, compose, secret } = await import(pathToFileURL(join(root, 'ops/local.mjs')).href);
+  const { assertAccepted, assertDenied, assertReceived, assertRevoked } = await import(pathToFileURL(join(root, 'examples/roundtrip.mjs')).href);
   const project = await init(join(directory, 'project'), { name, deploymentId, port: await port(), image });
   const images = JSON.parse(await readFile(join(root, 'ops/images.json'), 'utf8'));
   const path = join(project.directory, 'compose.yaml');
@@ -29,19 +30,20 @@ try {
   const base = `http://127.0.0.1:${project.port}`, wallet = 'http://' + compose(project, ['port', 'wallet', '7006']);
   await wait(async () => (await fetch(wallet + '/livez', { signal: AbortSignal.timeout(1000) })).ok);
   const key = await secret(project, 'management_key');
-  const issued = await post(base, '/api/issuance-sessions', { name: 'Synthetic MCP member', memberId: 'mcp-synthetic' }, key);
+  const memberId = 'mcp-synthetic';
+  const issued = await post(base, '/api/issuance-sessions', { name: 'Synthetic MCP member', memberId }, key);
   assert.equal(new URL(new URL(issued.offer).searchParams.get('credential_offer_uri')!).host, `host.docker.internal:${project.port}`);
   const { walletId } = await post(wallet, '/wallet', {}), { keyId } = await post(wallet, `/wallet/${walletId}/keys/generate`, { backend: 'jwk', keyType: 'secp256r1' });
-  const received = await post(wallet, `/wallet/${walletId}/credentials/receive`, { offerUrl: issued.offer, keyId }); assert.equal(received.credentialIds.length, 1); stage('held');
+  const received = await post(wallet, `/wallet/${walletId}/credentials/receive`, { offerUrl: issued.offer, keyId }); assertReceived(received); stage('held');
   const request = await post(base, '/api/presentation-requests', {}, key);
   assert.equal(new URL(new URL(request.request).searchParams.get('request_uri')!).host, `host.docker.internal:${project.port}`);
   assert.equal((await post(wallet, `/wallet/${walletId}/credentials/present`, { requestUrl: request.request })).transmission_success, true);
   const result = async () => { const response = await fetch(base + `/api/presentation-requests/${request.id}/result`, { headers: { authorization: `Bearer ${key}` }, redirect: 'error', signal: AbortSignal.timeout(10000) }); assert.ok(response.ok); return response.json(); };
-  const accepted = await result(); assert.equal(accepted.accepted, true); stage('verified');
+  const accepted = await result(); assertAccepted(issued, request, memberId, accepted); stage('verified');
   const checks = ['issued', 'held', 'presented', 'accepted'];
   if (scenario === 'revocation') {
-    assert.equal((await post(base, `/api/credentials/${issued.credentialId}/revoke`, {}, key)).revoked, true);
-    const denied = await result(); assert.equal(denied.accepted, false); assert.equal(denied.verifiedAt, accepted.verifiedAt); stage('revoked'); checks.push('revoked', 'not-accepted-after-revocation');
+    assertRevoked(issued, await post(base, `/api/credentials/${issued.credentialId}/revoke`, {}, key));
+    assertDenied(accepted, await result()); stage('revoked'); checks.push('revoked', 'not-accepted-after-revocation');
   }
   stage('complete'); await new Promise<void>((resolve, reject) => process.send?.({ type: 'result', checks }, error => error ? reject(error) : resolve()));
 } catch { process.exitCode = 1; }
