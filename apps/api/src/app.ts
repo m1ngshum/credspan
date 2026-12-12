@@ -1,4 +1,5 @@
 import 'reflect-metadata';
+import { isUtf8 } from 'node:buffer';
 import { timingSafeEqual } from 'node:crypto';
 import express from 'express';
 import { Module } from '@nestjs/common';
@@ -219,8 +220,10 @@ export function installBodyParsers(server: express.Express) {
     MANAGEMENT_API_PATH,
     express.json({
       limit: '32kb',
-      // Retain buffered decoding for JSON requests to the management routes.
-      verify() {},
+      verify(_request, _response, body, encoding) {
+        // Reject invalid UTF-8 before decoding can replace bytes in credential attributes.
+        if (encoding !== 'utf-8' || !isUtf8(body)) throw Error('Expected UTF-8 JSON');
+      },
     }),
     express.urlencoded({
       extended: false,

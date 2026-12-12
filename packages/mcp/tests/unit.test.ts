@@ -140,10 +140,15 @@ test('clean service-image cache fails immediately without implicit pulls; explic
   const state = join(directory, 'state.json'), calls = join(directory, 'calls.jsonl'), peerLabel = join(directory, 'peer-label.json'), apiLabel = join(directory, 'api-label.json');
   const architecture = process.arch === 'x64' ? 'amd64' : process.arch;
   await writeFile(apiLabel, JSON.stringify({ ...profile, architecture }));
-  await writeFile(state, '[]'); await writeFile(calls, ''); await writeFile(peerLabel, JSON.stringify(profile.peerDependencyPatch));
+  const peerLabels = {
+    'credspan.probe.patch.sha256': profile.peerPatch,
+    'credspan.dependencies.patch.sha256': profile.peerDependencyPatch,
+    'credspan.os.packages': images.walletPackages as string,
+  };
+  await writeFile(state, '[]'); await writeFile(calls, ''); await writeFile(peerLabel, JSON.stringify(peerLabels));
   const executable = join(directory, 'docker');
   await writeFile(executable, `#!${process.execPath}
-const fs=require('fs'),args=process.argv.slice(2).slice(2),images=${JSON.stringify(images)},profile=${JSON.stringify(profile)};
+const fs=require('fs'),args=process.argv.slice(2).slice(2),images=${JSON.stringify(images)};
 fs.appendFileSync(${JSON.stringify(calls)},JSON.stringify(args)+'\\n');
 if(args[0]==='info'){console.log(JSON.stringify([{Name:'compose',Path:'/fixture/compose'}]));process.exit(0);}
 const cached=JSON.parse(fs.readFileSync(${JSON.stringify(state)},'utf8'));
@@ -151,7 +156,7 @@ if(args[0]==='pull'&&[images.postgres,images.caddy].includes(args[1])){cached.pu
 if(args[0]!=='image'||args[1]!=='inspect')process.exit(8);
 const ref=args[2];if(!['credspan-api:local',images.wallet,...cached].includes(ref))process.exit(1);
 const apiLabel=JSON.parse(fs.readFileSync(${JSON.stringify(apiLabel)},'utf8'));
-console.log(JSON.stringify({Id:'sha256:'+'a'.repeat(64),Architecture:apiLabel.architecture,Config:{Labels:ref==='credspan-api:local'?{'org.opencontainers.image.source':apiLabel.repository,'org.opencontainers.image.revision':apiLabel.apiSource}:{'credspan.probe.patch.sha256':profile.peerPatch,'credspan.dependencies.patch.sha256':JSON.parse(fs.readFileSync(${JSON.stringify(peerLabel)},'utf8'))}}}));
+console.log(JSON.stringify({Id:'sha256:'+'a'.repeat(64),Architecture:apiLabel.architecture,Config:{Labels:ref==='credspan-api:local'?{'org.opencontainers.image.source':apiLabel.repository,'org.opencontainers.image.revision':apiLabel.apiSource}:JSON.parse(fs.readFileSync(${JSON.stringify(peerLabel)},'utf8'))}}));
 `, { mode: 0o700 });
   const env = { ...minimalEnvironment(), PATH: directory + ':' + minimalEnvironment().PATH, DOCKER_HOST: 'unix:///fixture/docker.sock' };
   try {
@@ -167,11 +172,16 @@ console.log(JSON.stringify({Id:'sha256:'+'a'.repeat(64),Architecture:apiLabel.ar
     assert.deepEqual(recorded.filter(args => args[0] === 'pull'), [['pull', images.postgres], ['pull', images.caddy]]);
     const check = `import{cachedImages}from${JSON.stringify(new URL('../src/profile.js', import.meta.url).href)};await cachedImages({endpoint:'unix:///fixture/docker.sock'});console.log('ready');`;
     assert.equal(await command(process.execPath, ['--input-type=module', '-e', check], { env }), 'ready');
-    for (const peerPatch of ['', 'outdated-dependency-patch']) {
-      await writeFile(peerLabel, JSON.stringify(peerPatch));
+    for (const mismatch of [
+      { 'credspan.os.packages': undefined },
+      { 'credspan.os.packages': peerLabels['credspan.os.packages'].replace(/\blibc6=\S+/, 'libc6=2.43-2ubuntu2.7') },
+      { 'credspan.dependencies.patch.sha256': '' },
+      { 'credspan.dependencies.patch.sha256': 'outdated-dependency-patch' },
+    ]) {
+      await writeFile(peerLabel, JSON.stringify({ ...peerLabels, ...mismatch }));
       await assert.rejects(command(process.execPath, ['--input-type=module', '-e', check], { env }));
     }
-    await writeFile(peerLabel, JSON.stringify(profile.peerDependencyPatch));
+    await writeFile(peerLabel, JSON.stringify(peerLabels));
     for (const mismatch of [{ apiSource: '0'.repeat(40) }, { repository: 'https://example.invalid/wrong-source' }, { architecture: architecture === 'arm64' ? 'amd64' : 'arm64' }]) {
       await writeFile(apiLabel, JSON.stringify({ ...profile, architecture, ...mismatch }));
       const before = (await readFile(calls, 'utf8')).trim().split('\n').length;

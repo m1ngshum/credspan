@@ -11,8 +11,9 @@ export function isIssuance(data: unknown): data is CreateIssuanceResponse {
   return record(data) && text(data.id) && text(data.offer) && text(data.credentialId) && date(data.expiresAt);
 }
 
-export function isIssuanceStatus(data: unknown): data is GetIssuanceStatusResponse {
-  return record(data) && text(data.id) && text(data.state) && text(data.credentialId) && date(data.expiresAt)
+export function isIssuanceStatus(data: unknown, issued: CreateIssuanceResponse): data is GetIssuanceStatusResponse {
+  return record(data) && data.id === issued.id && data.credentialId === issued.credentialId && text(data.state)
+    && date(data.expiresAt) && Date.parse(data.expiresAt) === Date.parse(issued.expiresAt)
     && typeof data.tokenConsumed === 'boolean' && typeof data.credentialAttempted === 'boolean';
 }
 
@@ -20,14 +21,15 @@ export function isPresentation(data: unknown): data is CreatePresentationRespons
   return record(data) && text(data.id) && text(data.request) && date(data.expiresAt);
 }
 
-export function isPresentationResult(data: unknown): data is GetPresentationResultResponse {
-  if (!record(data) || !text(data.id) || !date(data.checkedAt)) return false;
-  if (data.accepted === false) {
-    return !('verifiedAt' in data || 'authorizationExpiresAt' in data)
-      || (date(data.verifiedAt) && date(data.authorizationExpiresAt));
-  }
-  return data.accepted === true && date(data.verifiedAt) && date(data.authorizationExpiresAt)
-    && text(data.credentialId) && text(data.memberId) && date(data.expiresAt);
+export function isPresentationResult(data: unknown, presentation: CreatePresentationResponse): data is GetPresentationResultResponse {
+  if (!record(data) || data.id !== presentation.id || !date(data.checkedAt)) return false;
+  if (data.accepted === false && !('verifiedAt' in data || 'authorizationExpiresAt' in data)) return true;
+  if (!date(data.verifiedAt) || !date(data.authorizationExpiresAt)) return false;
+  const deadline = Date.parse(presentation.expiresAt), checked = Date.parse(data.checkedAt), verified = Date.parse(data.verifiedAt);
+  if (Date.parse(data.authorizationExpiresAt) !== deadline || verified >= deadline || verified > checked) return false;
+  if (data.accepted === false) return true;
+  return data.accepted === true && text(data.credentialId) && text(data.memberId) && date(data.expiresAt)
+    && checked < deadline && checked < Date.parse(data.expiresAt);
 }
 
 export function isRevocation(data: unknown, credentialId: string): data is RevokeCredentialResponse {
