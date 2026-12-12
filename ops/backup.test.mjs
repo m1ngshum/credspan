@@ -84,6 +84,28 @@ function mockFilesystem(t, method, implementation) {
   t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
 }
 
+test('backup refuses publication when the authentication tag puts the archive over 10 GiB', async t => {
+  const { spawn } = await import('node:child_process');
+  const { once } = await import('node:events');
+  const directory = await mkdtemp(join(tmpdir(), 'credspan-export-limit-'));
+  const open = fs.open;
+  try {
+    const child = spawn(process.execPath, ['-e', "process.stdout.end('archive')"]);
+    const closed = once(child, 'close');
+    mockFilesystem(t, 'open', async (...args) => {
+      const file = await open(...args);
+      t.mock.method(file, 'stat', async () => {
+        await closed;
+        return { size: 10 * 1024 ** 3 - 15 };
+      });
+      return file;
+    });
+    await assert.rejects(encryptProcessBackup(child, randomBytes(32), join(directory, 'archive.enc')), /before backup publication/);
+    assert.equal(child.exitCode, 0);
+    assert.deepEqual(await readdir(directory), []);
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
 for (const failure of ['stat', 'mkdtemp', 'chmod']) test(`backup verification cleans up after ${failure} failure`, async t => {
   const directory = await mkdtemp(join(tmpdir(), 'credspan-verify-test-'));
   const source = join(directory, 'archive.enc'), key = randomBytes(32);

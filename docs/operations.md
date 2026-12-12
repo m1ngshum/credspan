@@ -76,7 +76,7 @@ Backups use AES-256-GCM with a fresh nonce and authenticated format header. Expo
 
 If a cleanup warning says `Backup published`, keep the destination and remove only the staging directory named in the warning. After an abrupt termination, remove any leftover encrypted `.credspan-backup-*` staging directory once the export process has stopped.
 
-The **entire** authentication tag is checked into a private temporary artifact before any restore database mutation. Wrong key/tamper therefore cannot partially restore a database. Archive size is bounded at 10 GiB. Restore temporarily holds an authenticated plaintext archive in a private directory and removes it afterward.
+The **entire** authentication tag is checked into a private temporary artifact before any restore database mutation. Wrong key/tamper therefore cannot partially restore a database. Export checks the size after staging the encrypted data. Export and restore both reject archives larger than 10 GiB, including the header and authentication tag. Restore temporarily holds an authenticated plaintext archive in a private directory and removes it afterward.
 
 All maintenance is serialized by an exclusive private lock. Fence/rotation rereads external generation, disables runtime login, terminates only the intended role/store sessions and replaces the runtime password before reopening LOGIN. Managed workers are recreated with new generation-specific private secret volumes. Unknown stale workers retain invalid database credentials; merely stopping known containers is insufficient. The HTTP and acceptance boundaries recheck the fence, including in-flight responses. A paused native write resumed after completed retirement is tested separately from an in-process flag.
 
