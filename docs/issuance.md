@@ -1,6 +1,6 @@
 # Membership issuance API
 
-This is a real authenticated issuer surface in the local and private hosted synthetic sandboxes. It remains a single configured administrator and active issuer, with the modified-wallet compatibility limits documented separately. The [console, OpenAPI and generated SDK](developer-experience.md) use these endpoints.
+The local and private hosted synthetic sandboxes use one configured administrator and one active issuer. See the [wallet compatibility evidence](compatibility.md) for the modified 1.2.1 regression and the separate unmodified walt.id 1.3.1 tests. The [console, OpenAPI and generated SDK](developer-experience.md) use these endpoints.
 
 `POST /api/issuance-sessions` requires `Authorization: Bearer <management-key>` and exactly:
 
@@ -14,9 +14,11 @@ The response has `id`, the short-lived `offer` URI, a stable server-generated `c
 
 `GET /api/issuance-sessions/{id}` requires the same bearer key. It returns only `id`, `state`, `credentialId`, `expiresAt`, `tokenConsumed` and `credentialAttempted`. It never returns member attributes, grant secrets, bearer tokens, keys or raw credentials. Unknown sessions and sessions outside the configured active issuer return 404; unavailable storage returns a sanitized 503 rather than pretending the session is missing. This is single-admin authorization, not a multitenant ownership model. Status reads remain usable after credential expiry. The managed cohort now has [signed status and authenticated revocation](verification.md).
 
+Treat the offer as a secret. Share it only with the intended test wallet and keep it out of logs. A single-use grant prevents a second redemption, but it cannot identify who redeemed the offer first. This profile has no transaction code or sender-constrained access token. The ES256 proof binds the credential to a holder key. It does not bind the original offer to an intended recipient. See [OpenID4VCI Final §13.6](https://openid.net/specs/openid-4-verifiable-credential-issuance-1_0-final.html#section-13.6) and [OAuth Security BCP §2.2](https://www.rfc-editor.org/rfc/rfc9700.html#section-2.2) (checked 2026-12-12).
+
 ## Atomic consumption and failures
 
-Use the advertised `nonce_endpoint` with `POST` to obtain `c_nonce` for the JWT proof. The nonce response uses `Cache-Control: no-store`. Credo 0.7.5 also returns legacy nonce fields in the token response. [OpenID4VCI 1.0 §7](https://openid.net/specs/openid-4-verifiable-credential-issuance-1_0.html#section-7)
+Use the advertised `nonce_endpoint` with `POST` to obtain `c_nonce` for the JWT proof. The nonce response uses `Cache-Control: no-store`. Credo 0.7.5 also returns legacy nonce fields in the token response. [OpenID4VCI 1.0 §7](https://openid.net/specs/openid-4-verifiable-credential-issuance-1_0-final.html#section-7)
 
 The credential proof uses `typ: openid4vci-proof+jwt`, `alg: ES256` and an embedded public P-256 JWK. The issuer accepts `iat` up to 60 seconds old and up to 5 seconds ahead of the server clock. The protected header supports only `typ`, `alg` and `jwk`. Credo verifies the signature, audience and signed nonce after the issuer claims the attempt.
 

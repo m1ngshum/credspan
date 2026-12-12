@@ -12,6 +12,8 @@ As checked against the official npm registry on 2026-11-12, latest `@hey-api/ope
 
 ## Qualification performed
 
+The tests and audit counts in this section describe the November 2026 generator qualification. For the current lockfile, see [dated advisory coverage](#npm-and-upstream-advisory-coverage).
+
 The exact public parser/generator release tags both resolve to source commit `c9dc0b94b0bfd53b8614e31f450607e1db4d3c05` in [hey-api/hey-api](https://github.com/hey-api/hey-api/tree/c9dc0b94b0bfd53b8614e31f450607e1db4d3c05). In an isolated temporary sparse checkout of `packages/json-schema-ref-parser` and `specs`, all **20 upstream tests in three files passed** using the source's pinned Vitest 4.1.8, Node 26.13.1 and the patched installed parser-child dependencies. No upstream test/snapshot or fixture was edited. This includes real reference/bundle/YAML fixtures; the npm tarball alone omits the monorepo specs directory and is insufficient to reproduce the full suite.
 
 Repository checks add JSON parsing/internal-reference preservation, valid YAML anchors/merge values, ordered maps, malformed/duplicate rejection and bounded empty-source merge work using the actually resolved parser's YAML version. `pnpm --filter @credspan/sdk check` asserts that resolved child version is 4.3.2 and runs those regressions. They do not claim to reproduce every advisory payload.
@@ -39,6 +41,8 @@ The adaptation adds fatal UTF-8/canonical base64url JSON checks before legacy de
 The raw audit continues to identify the original deprecated package versions/advisory; patching source does not change their published version metadata. Retain raw findings and distinguish qualified corrected behavior from a clean dependency audit or complete upstream-package replacement. Remove these patches only after a compatible maintained upstream graph eliminates the legacy decoder, with caller/API, signed-negative, wallet, build and raw audit requalification.
 
 ## npm and upstream advisory coverage
+
+On **2026-12-12**, `pnpm audit --json` against the frozen lockfile returned 26 advisories (1 critical, 24 high, 1 moderate). Of these, 22 matched `tar@7.5.24`, three matched the SDK generator's `cross-spawn@7.0.6` on Windows, and one matched both backported `@sd-jwt/decode` versions. The critical rating comes from npm for [CVE-2026-137199](https://github.com/advisories/GHSA-ghv9-86vm-4v8m). These are version matches. The count excludes the separate upstream range review below and does not measure runtime exposure.
 
 The public lockfile review on **2026-12-01** compared npm Bulk Advisory results with upstream project advisories. npm matched the legacy SD-JWT decoders and `cross-spawn` 7.0.6. Upstream entries also matched versions in the pinned `@openid4vc` and SD-JWT VC graph. Version qualification uses both sources. [npm Bulk Advisory documentation](https://docs.npmjs.com/cli/commands/npm-audit#bulk-advisory-endpoint) · [Identity Common advisories](https://github.com/openwallet-foundation-labs/identity-common-ts/security/advisories) · [cross-spawn advisories](https://github.com/moxystudio/node-cross-spawn/security/advisories)
 
