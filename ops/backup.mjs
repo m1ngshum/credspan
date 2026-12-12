@@ -5,6 +5,7 @@ import { PassThrough } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
+const MAX_ARCHIVE_BYTES = 10 * 1024 ** 3;
 const MAGIC = Buffer.from('CRDSPN01');
 const keyCheck = key => { if (!Buffer.isBuffer(key) || key.length !== 32) throw Error('Backup key must be 32 random bytes'); };
 export async function encryptBackup(input, key, destination) {
@@ -19,19 +20,22 @@ export async function encryptBackup(input, key, destination) {
     await pipeline(input, cipher, createWriteStream(destination, { fd: file.fd, autoClose: false, start: header.length }));
     const size = (await file.stat()).size;
     if (size === header.length) throw Error('Empty backup');
-    if ((await file.write(cipher.getAuthTag(), 0, 16, size)).bytesWritten !== 16) throw Error('Incomplete backup authentication tag'); await file.sync();
+    const tag = cipher.getAuthTag();
+    if (size + tag.length > MAX_ARCHIVE_BYTES) throw Error('Invalid backup size');
+    if ((await file.write(tag, 0, tag.length, size)).bytesWritten !== tag.length) throw Error('Incomplete backup authentication tag'); await file.sync();
   } catch (error) { await unlink(destination).catch(() => {}); throw error; }
   finally { await file.close(); }
 }
 export async function withVerifiedBackup(source, key, restore) {
   keyCheck(key);
   const encrypted = await open(source, 'r');
-  const info = await encrypted.stat();
-  if (!info.isFile() || info.size < 36 || info.size > 10 * 1024 ** 3) { await encrypted.close(); throw Error('Invalid backup size'); }
-  const directory = await mkdtemp(join(tmpdir(), 'credspan-verified-backup-')); await chmod(directory, 0o700);
-  const path = join(directory, 'archive.dump');
-  let plaintext;
+  let directory, plaintext, restored = false;
   try {
+    const info = await encrypted.stat();
+    if (!info.isFile() || info.size < 36 || info.size > MAX_ARCHIVE_BYTES) throw Error('Invalid backup size');
+    directory = await mkdtemp(join(tmpdir(), 'credspan-verified-backup-'));
+    await chmod(directory, 0o700);
+    const path = join(directory, 'archive.dump');
     const header = Buffer.alloc(20), tag = Buffer.alloc(16);
     await encrypted.read(header, 0, 20, 0); await encrypted.read(tag, 0, 16, info.size - 16);
     if (!header.subarray(0, 8).equals(MAGIC)) throw Error('Unsupported backup format');
@@ -40,8 +44,19 @@ export async function withVerifiedBackup(source, key, restore) {
     await pipeline(createReadStream(source, { fd: encrypted.fd, autoClose: false, start: 20, end: info.size - 17 }), decipher, createWriteStream(path, { fd: plaintext.fd, autoClose: false }));
     await plaintext.sync();
     // Only after decipher.final has authenticated the complete archive may a database mutation begin.
-    return await restore(path);
-  } finally { await Promise.allSettled([plaintext?.close(), encrypted.close()]); await rm(directory, { recursive: true, force: true }); }
+    const result = await restore(path);
+    restored = true;
+    return result;
+  } finally {
+    await Promise.allSettled([plaintext?.close(), encrypted.close()]);
+    if (directory) {
+      try { await rm(directory, { recursive: true, force: true }); }
+      catch (error) {
+        if (restored) throw error;
+        console.warn(`Backup verification cleanup failed. Remove directory ${JSON.stringify(directory)} manually.`);
+      }
+    }
+  }
 }
 
 export async function encryptProcessBackup(child, key, destination) {

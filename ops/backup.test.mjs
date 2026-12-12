@@ -84,6 +84,71 @@ function mockFilesystem(t, method, implementation) {
   t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
 }
 
+test('backup refuses publication when the authentication tag puts the archive over 10 GiB', async t => {
+  const { spawn } = await import('node:child_process');
+  const { once } = await import('node:events');
+  const directory = await mkdtemp(join(tmpdir(), 'credspan-export-limit-'));
+  const open = fs.open;
+  try {
+    const child = spawn(process.execPath, ['-e', "process.stdout.end('archive')"]);
+    const closed = once(child, 'close');
+    mockFilesystem(t, 'open', async (...args) => {
+      const file = await open(...args);
+      t.mock.method(file, 'stat', async () => {
+        await closed;
+        return { size: 10 * 1024 ** 3 - 15 };
+      });
+      return file;
+    });
+    await assert.rejects(encryptProcessBackup(child, randomBytes(32), join(directory, 'archive.enc')), /before backup publication/);
+    assert.equal(child.exitCode, 0);
+    assert.deepEqual(await readdir(directory), []);
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+for (const failure of ['stat', 'mkdtemp', 'chmod']) test(`backup verification cleans up after ${failure} failure`, async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'credspan-verify-test-'));
+  const source = join(directory, 'archive.enc'), key = randomBytes(32);
+  const open = fs.open, create = mkdtemp, error = Error('synthetic setup failure');
+  const fail = async () => { throw error; };
+  let encrypted, restored = false;
+  try {
+    await encryptBackup(Readable.from('archive'), key, source);
+    mockFilesystem(t, 'open', async (...args) => {
+      encrypted = await open(...args);
+      if (failure === 'stat') t.mock.method(encrypted, 'stat', fail);
+      return encrypted;
+    });
+    mockFilesystem(t, 'mkdtemp', failure === 'mkdtemp' ? fail : () => create(join(directory, 'verified-')));
+    if (failure === 'chmod') mockFilesystem(t, 'chmod', fail);
+    await assert.rejects(withVerifiedBackup(source, key, () => { restored = true; }), cause => cause === error);
+    assert.equal(restored, false);
+    assert.deepEqual(await readdir(directory), ['archive.enc']);
+    assert.equal(encrypted.fd, -1);
+  } finally {
+    await encrypted?.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('backup verification preserves chmod failure and warns when removal also fails', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'credspan-verify-test-'));
+  const source = join(directory, 'archive.enc'), key = randomBytes(32);
+  const create = mkdtemp, remove = rm, error = Error('synthetic chmod failure');
+  const warn = t.mock.method(console, 'warn', () => {});
+  try {
+    await encryptBackup(Readable.from('archive'), key, source);
+    const verified = await create(join(directory, 'verified-'));
+    mockFilesystem(t, 'mkdtemp', async () => verified);
+    mockFilesystem(t, 'chmod', async () => { throw error; });
+    mockFilesystem(t, 'rm', async () => { throw Error('synthetic cleanup failure'); });
+    await assert.rejects(withVerifiedBackup(source, key, assert.fail), cause => cause === error);
+    assert.equal(fs.rm.mock.calls[0].arguments[0], verified);
+    assert.equal(warn.mock.callCount(), 1);
+    assert.ok(warn.mock.calls[0].arguments[0].includes(JSON.stringify(verified)));
+  } finally { await remove(directory, { recursive: true, force: true }); }
+});
+
 for (const code of [0, 7]) test(`backup handles exporter exit ${code} before staging starts`, { timeout: 10000 }, async t => {
   const { spawn } = await import('node:child_process');
   const { once } = await import('node:events');
