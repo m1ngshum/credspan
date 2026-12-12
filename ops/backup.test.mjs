@@ -2,10 +2,11 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { Readable } from 'node:stream';
-import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
+import fs, { access, mkdtemp, readFile, readdir, stat, writeFile, rm } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { encryptBackup, withVerifiedBackup, restoreProcessBackup } from './backup.mjs';
+import { encryptBackup, encryptProcessBackup, withVerifiedBackup, restoreProcessBackup } from './backup.mjs';
 
 test('restore waits for child success and retires children after input or process failure', { timeout: 15000 }, async () => {
   const { spawn } = await import('node:child_process');
@@ -51,19 +52,98 @@ test('backup is fully authenticated before restore callback and rejects wrong ke
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
 
+test('backup destination appears only after the export process succeeds', { timeout: 10000 }, async () => {
+  const { spawn } = await import('node:child_process');
+  const { once } = await import('node:events');
+  const directory = await mkdtemp(join(tmpdir(), 'credspan-export-success-'));
+  const destination = join(directory, 'archive.enc'), key = randomBytes(32);
+  const child = spawn(process.execPath, ['-e', "process.on('message', () => process.exit(0)); process.stdout.end('synthetic archive')"], { stdio: ['ignore', 'pipe', 'ignore', 'ipc'] });
+  const stdoutEnded = once(child.stdout, 'end');
+  const backup = encryptProcessBackup(child, key, destination);
+  try {
+    await stdoutEnded;
+    assert.equal(child.exitCode, null);
+    await assert.rejects(access(destination), { code: 'ENOENT' });
+    child.send('finish');
+    await backup;
+    assert.deepEqual(await readdir(directory), ['archive.enc']);
+    assert.equal((await stat(destination)).mode & 0o777, 0o600);
+    await withVerifiedBackup(destination, key, async path => {
+      assert.equal(await readFile(path, 'utf8'), 'synthetic archive');
+    });
+  } finally {
+    child.kill();
+    await backup.catch(() => {});
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+function mockFilesystem(t, method, implementation) {
+  t.mock.method(fs, method, implementation);
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+}
+
+for (const code of [0, 7]) test(`backup handles exporter exit ${code} before staging starts`, { timeout: 10000 }, async t => {
+  const { spawn } = await import('node:child_process');
+  const { once } = await import('node:events');
+  const directory = await mkdtemp(join(tmpdir(), 'credspan-export-delay-'));
+  const destination = join(directory, 'archive.enc'), key = randomBytes(32);
+  const child = spawn(process.execPath, ['-e', `process.stdout.end(Buffer.alloc(4096, 42)); process.exitCode=${code}`], { stdio: ['ignore', 'pipe', 'ignore'] });
+  const closed = once(child, 'close'), create = mkdtemp;
+  mockFilesystem(t, 'mkdtemp', async prefix => { await closed; return create(prefix); });
+  try {
+    const backup = encryptProcessBackup(child, key, destination);
+    if (code !== 0) {
+      await assert.rejects(backup, /before backup publication/);
+      assert.deepEqual(await readdir(directory), []);
+      return;
+    }
+    await backup;
+    const restored = await withVerifiedBackup(destination, key, path => readFile(path));
+    assert.deepEqual(restored, Buffer.alloc(4096, 42));
+  } finally { child.kill(); await rm(directory, { recursive: true, force: true }); }
+});
+
+test('cleanup failure after publication warns with the staging path and leaves a usable backup', async t => {
+  const { spawn } = await import('node:child_process');
+  const directory = await mkdtemp(join(tmpdir(), 'credspan-export-cleanup-'));
+  const destination = join(directory, 'archive.enc'), key = randomBytes(32);
+  const warn = t.mock.method(console, 'warn', () => {});
+  const remove = rm;
+  mockFilesystem(t, 'rm', async (path, options) => {
+    if (path.startsWith(join(directory, '.credspan-backup-'))) throw Error('synthetic cleanup failure');
+    return remove(path, options);
+  });
+  try {
+    const child = spawn(process.execPath, ['-e', "process.stdout.end('export')"], { stdio: ['ignore', 'pipe', 'ignore'] });
+    await encryptProcessBackup(child, key, destination);
+    const staging = (await readdir(directory)).find(name => name.startsWith('.credspan-backup-'));
+    assert.ok(staging);
+    assert.equal(warn.mock.callCount(), 1);
+    const message = warn.mock.calls[0].arguments.join(' ');
+    assert.match(message, /backup published/i);
+    assert.ok(message.includes(join(directory, staging)));
+    assert.equal(await withVerifiedBackup(destination, key, path => readFile(path, 'utf8')), 'export');
+  } finally { await remove(directory, { recursive: true, force: true }); }
+});
+
 test('failed export emitting bytes leaves no encrypted archive and reaps its child', async () => {
   const { spawn } = await import('node:child_process');
-  const { access } = await import('node:fs/promises');
-  const { encryptProcessBackup } = await import('./backup.mjs');
   const directory = await mkdtemp(join(tmpdir(), 'credspan-export-fail-'));
   try {
     const destination = join(directory, 'incomplete.enc');
     const child = spawn(process.execPath, ['-e', "process.stdout.write(Buffer.alloc(65536)); process.exitCode=1"], { stdio: ['ignore', 'pipe', 'ignore'] });
     await assert.rejects(encryptProcessBackup(child, randomBytes(32), destination));
     await assert.rejects(access(destination)); assert.equal(child.exitCode, 1);
+    const empty = spawn(process.execPath, ['-e', ''], { stdio: ['ignore', 'pipe', 'ignore'] });
+    await assert.rejects(encryptProcessBackup(empty, randomBytes(32), destination), /before backup publication/);
+    assert.equal(empty.exitCode, 0);
+    assert.deepEqual(await readdir(directory), []);
     await writeFile(destination, 'existing archive');
-    const duplicate = spawn(process.execPath, ['-e', "process.stdout.write('export');process.exitCode=1"], { stdio: ['ignore', 'pipe', 'ignore'] });
+    const duplicate = spawn(process.execPath, ['-e', "process.stdout.write('export')"], { stdio: ['ignore', 'pipe', 'ignore'] });
     await assert.rejects(encryptProcessBackup(duplicate, randomBytes(32), destination));
     assert.equal(await readFile(destination, 'utf8'), 'existing archive');
+    assert.deepEqual(await readdir(directory), ['incomplete.enc']);
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
