@@ -72,7 +72,9 @@ JS
 
 The initializer accepts explicit local name/port/control-directory options; the CLI's simple init uses fixed defaults. Recovery refuses an existing target database. Copy only the original store wrapping key into the target's validated secret file. Keep the backup decryption key separate from its archive. Never copy an old control generation file or runtime database password. If preparation or maintenance fails, retain the private state and inspect the fenced condition; do not rerun initialization over an existing target or reset the generation.
 
-Backups use AES-256-GCM with a fresh nonce and authenticated format header. Exports stage encrypted data in a private directory beside the destination. After `pg_dump` succeeds and the archive is synced, a hard link publishes it without replacing an existing file. Use a filesystem that supports hard links. Export failures clean up staging data and reap the child. After an abrupt termination, remove any leftover encrypted `.credspan-backup-*` staging directory once the export process has stopped.
+Backups use AES-256-GCM with a fresh nonce and authenticated format header. Exports stage encrypted data in a private directory beside the destination. After `pg_dump` succeeds and the nonempty archive is synced, a hard link publishes it without replacing an existing file. Use a filesystem that supports hard links. Failed exports reap the child and attempt to remove staging data.
+
+If a cleanup warning says `Backup published`, keep the destination and remove only the staging directory named in the warning. After an abrupt termination, remove any leftover encrypted `.credspan-backup-*` staging directory once the export process has stopped.
 
 The **entire** authentication tag is checked into a private temporary artifact before any restore database mutation. Wrong key/tamper therefore cannot partially restore a database. Archive size is bounded at 10 GiB. Restore temporarily holds an authenticated plaintext archive in a private directory and removes it afterward.
 

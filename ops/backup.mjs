@@ -1,6 +1,7 @@
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
 import { open, unlink, mkdtemp, rm, chmod, link } from 'node:fs/promises';
+import { PassThrough } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -13,8 +14,11 @@ export async function encryptBackup(input, key, destination) {
     const nonce = randomBytes(12), header = Buffer.concat([MAGIC, nonce]);
     if ((await file.write(header)).bytesWritten !== header.length) throw Error('Incomplete backup header');
     const cipher = createCipheriv('aes-256-gcm', key, nonce); cipher.setAAD(MAGIC);
+    // A failed exporter may have closed the buffer during file setup, before pipeline can observe it.
+    if (input.destroyed) throw Error('Backup input closed before encryption');
     await pipeline(input, cipher, createWriteStream(destination, { fd: file.fd, autoClose: false, start: header.length }));
     const size = (await file.stat()).size;
+    if (size === header.length) throw Error('Empty backup');
     if ((await file.write(cipher.getAuthTag(), 0, 16, size)).bytesWritten !== 16) throw Error('Incomplete backup authentication tag'); await file.sync();
   } catch (error) { await unlink(destination).catch(() => {}); throw error; }
   finally { await file.close(); }
@@ -46,24 +50,33 @@ export async function encryptProcessBackup(child, key, destination) {
     child.once('error', reject);
     child.once('close', code => code === 0 ? resolve() : reject(Error('Database export failed')));
   });
-  let stagingDirectory;
+  // Node can drain unconsumed stdout on child exit while staging is still pending.
+  const output = new PassThrough();
+  const buffered = pipeline(child.stdout, output);
+  let stagingDirectory, published = false;
   const encrypted = mkdtemp(join(dirname(destination), '.credspan-backup-')).then(async directory => {
     stagingDirectory = directory;
     const archive = join(directory, 'archive.enc');
-    await encryptBackup(child.stdout, key, archive);
+    await encryptBackup(output, key, archive);
     return archive;
   });
   try {
-    const [archive] = await Promise.all([encrypted, completed]);
+    const [archive] = await Promise.all([encrypted, buffered, completed]);
     // Publish the completed archive atomically without replacing an existing destination.
     await link(archive, destination);
+    published = true;
   } catch {
-    child.kill('SIGTERM'); child.stdout.destroy();
+    child.kill('SIGTERM'); child.stdout.destroy(); output.destroy();
     const timer = setTimeout(() => child.kill('SIGKILL'), 1000); timer.unref();
-    try { await Promise.allSettled([encrypted, completed, closed]); } finally { clearTimeout(timer); }
+    try { await Promise.allSettled([encrypted, buffered, completed, closed]); } finally { clearTimeout(timer); }
     throw Error('Database export failed before backup publication');
   } finally {
-    if (stagingDirectory) await rm(stagingDirectory, { recursive: true, force: true });
+    if (stagingDirectory) {
+      try { await rm(stagingDirectory, { recursive: true, force: true }); }
+      catch {
+        console.warn(`${published ? 'Backup published' : 'Backup failed'}. Remove staging directory ${JSON.stringify(stagingDirectory)} manually.`);
+      }
+    }
   }
 }
 
