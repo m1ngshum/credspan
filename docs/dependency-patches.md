@@ -12,13 +12,15 @@ As checked against the official npm registry on 2026-11-12, latest `@hey-api/ope
 
 ## Qualification performed
 
+The tests and audit counts in this section describe the November 2026 generator qualification. For the current lockfile, see [dated advisory coverage](#npm-and-upstream-advisory-coverage).
+
 The exact public parser/generator release tags both resolve to source commit `c9dc0b94b0bfd53b8614e31f450607e1db4d3c05` in [hey-api/hey-api](https://github.com/hey-api/hey-api/tree/c9dc0b94b0bfd53b8614e31f450607e1db4d3c05). In an isolated temporary sparse checkout of `packages/json-schema-ref-parser` and `specs`, all **20 upstream tests in three files passed** using the source's pinned Vitest 4.1.8, Node 26.13.1 and the patched installed parser-child dependencies. No upstream test/snapshot or fixture was edited. This includes real reference/bundle/YAML fixtures; the npm tarball alone omits the monorepo specs directory and is insufficient to reproduce the full suite.
 
 Repository checks add JSON parsing/internal-reference preservation, valid YAML anchors/merge values, ordered maps, malformed/duplicate rejection and bounded empty-source merge work using the actually resolved parser's YAML version. `pnpm --filter @credspan/sdk check` asserts that resolved child version is 4.3.2 and runs those regressions. They do not claim to reproduce every advisory payload.
 
 Actual SDK generation was compared with the same controller-produced JSON input and identical generator/configuration: js-yaml 4.2.0 versus patched 4.3.2. Recursive file paths and SHA-256 contents of **all** generated artifacts were identical, including generic client templates. The qualification baseline was deliberately rerun with a temporary Node resolution hook selecting the installed old 4.2.0 parser child; it was not a timestamp claim that newly recorded hashes predated the patch. The additional `pnpm check:generated` compares the checkout with fresh output from a temporary workspace. It detects additions, deletions and byte changes independently of Git tracked status.
 
-The original generator qualification included TypeScript 6.0.3 builds, generated SDK/API checks and the browser and wallet journey. The advisory count from that run applies only to that dependency graph. See [dated advisory coverage](#npm-and-upstream-advisory-coverage) for subsequent checks.
+TypeScript 6.0.3 builds, actual generated SDK/API checks, the browser/independent-wallet journey and fresh audit qualify the installed graph. Fresh audit reports one remaining high legacy decoder advisory, zero moderate/critical; see [compatibility risks](compatibility.md). This is not a clean audit.
 
 ## Reproduction and retirement
 
