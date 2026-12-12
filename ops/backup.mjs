@@ -26,12 +26,13 @@ export async function encryptBackup(input, key, destination) {
 export async function withVerifiedBackup(source, key, restore) {
   keyCheck(key);
   const encrypted = await open(source, 'r');
-  const info = await encrypted.stat();
-  if (!info.isFile() || info.size < 36 || info.size > 10 * 1024 ** 3) { await encrypted.close(); throw Error('Invalid backup size'); }
-  const directory = await mkdtemp(join(tmpdir(), 'credspan-verified-backup-')); await chmod(directory, 0o700);
-  const path = join(directory, 'archive.dump');
-  let plaintext;
+  let directory, plaintext;
   try {
+    const info = await encrypted.stat();
+    if (!info.isFile() || info.size < 36 || info.size > 10 * 1024 ** 3) throw Error('Invalid backup size');
+    directory = await mkdtemp(join(tmpdir(), 'credspan-verified-backup-'));
+    await chmod(directory, 0o700);
+    const path = join(directory, 'archive.dump');
     const header = Buffer.alloc(20), tag = Buffer.alloc(16);
     await encrypted.read(header, 0, 20, 0); await encrypted.read(tag, 0, 16, info.size - 16);
     if (!header.subarray(0, 8).equals(MAGIC)) throw Error('Unsupported backup format');
@@ -41,7 +42,10 @@ export async function withVerifiedBackup(source, key, restore) {
     await plaintext.sync();
     // Only after decipher.final has authenticated the complete archive may a database mutation begin.
     return await restore(path);
-  } finally { await Promise.allSettled([plaintext?.close(), encrypted.close()]); await rm(directory, { recursive: true, force: true }); }
+  } finally {
+    await Promise.allSettled([plaintext?.close(), encrypted.close()]);
+    if (directory) await rm(directory, { recursive: true, force: true });
+  }
 }
 
 export async function encryptProcessBackup(child, key, destination) {
