@@ -26,7 +26,7 @@ export async function encryptBackup(input, key, destination) {
 export async function withVerifiedBackup(source, key, restore) {
   keyCheck(key);
   const encrypted = await open(source, 'r');
-  let directory, plaintext;
+  let directory, plaintext, restored = false;
   try {
     const info = await encrypted.stat();
     if (!info.isFile() || info.size < 36 || info.size > 10 * 1024 ** 3) throw Error('Invalid backup size');
@@ -41,10 +41,18 @@ export async function withVerifiedBackup(source, key, restore) {
     await pipeline(createReadStream(source, { fd: encrypted.fd, autoClose: false, start: 20, end: info.size - 17 }), decipher, createWriteStream(path, { fd: plaintext.fd, autoClose: false }));
     await plaintext.sync();
     // Only after decipher.final has authenticated the complete archive may a database mutation begin.
-    return await restore(path);
+    const result = await restore(path);
+    restored = true;
+    return result;
   } finally {
     await Promise.allSettled([plaintext?.close(), encrypted.close()]);
-    if (directory) await rm(directory, { recursive: true, force: true });
+    if (directory) {
+      try { await rm(directory, { recursive: true, force: true }); }
+      catch (error) {
+        if (restored) throw error;
+        console.warn(`Backup verification cleanup failed. Remove directory ${JSON.stringify(directory)} manually.`);
+      }
+    }
   }
 }
 
