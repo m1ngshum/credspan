@@ -18,7 +18,7 @@ Repository checks add JSON parsing/internal-reference preservation, valid YAML a
 
 Actual SDK generation was compared with the same controller-produced JSON input and identical generator/configuration: js-yaml 4.2.0 versus patched 4.3.2. Recursive file paths and SHA-256 contents of **all** generated artifacts were identical, including generic client templates. The qualification baseline was deliberately rerun with a temporary Node resolution hook selecting the installed old 4.2.0 parser child; it was not a timestamp claim that newly recorded hashes predated the patch. The additional `pnpm check:generated` compares the checkout with fresh output from a temporary workspace. It detects additions, deletions and byte changes independently of Git tracked status.
 
-TypeScript 6.0.3 builds, actual generated SDK/API checks, the browser/independent-wallet journey and fresh audit qualify the installed graph. Fresh audit reports one remaining high legacy decoder advisory, zero moderate/critical; see [compatibility risks](compatibility.md). This is not a clean audit.
+The original November qualification included TypeScript 6.0.3 builds, generated SDK/API checks and the browser journey with an independent wallet. The audit at that time reported one high legacy decoder advisory and no moderate or critical findings. See the [later advisory reviews](#npm-and-upstream-advisory-coverage) and [compatibility risks](compatibility.md#dependency-risks) for subsequent findings.
 
 ## Reproduction and retirement
 
