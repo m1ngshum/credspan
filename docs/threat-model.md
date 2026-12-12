@@ -25,6 +25,12 @@ The management API requires a configured administrator bearer key. Issuance acce
 
 A local URL allowlist and explicit sandbox flag constrain startup; they do not isolate a network. Default bind and published database/wallet ports are loopback. Tests temporarily bind the API to all interfaces so the separate wallet container can reach it; use only an isolated test machine/network. Default wallet peer authentication is disabled for isolated tests, not a shared deployment configuration. Management keys must not enter browser bundles, persistent storage, URLs, logs or fixtures. The explicitly local console holds a manually entered key in memory only; raw credentials remain in the independent wallet and protocol runtime. Review [dated dependency findings](dependency-patches.md#npm-and-upstream-advisory-coverage) for the backported PEX decoders, native installer, SDK generator and credential libraries. Their exposure depends on the operation and platform.
 
+### Cross-device consent
+
+The synthetic tests establish protocol outcomes. They cannot show that a person intended to authorize the device or session receiving the result. A fresh nonce, encrypted response and one-use session can all be valid when a user approves the wrong session.
+
+Before a cross-device pilot, assess consent phishing and session transfer for both the pre-authorized offer and the presentation request. Record how the user recognizes the initiating device, relying party and requested action. Select mitigations for each risk, including proximity where feasible, and decline the flow if residual risk is unacceptable. See [RFC 10027 §§2 and 6](https://www.rfc-editor.org/rfc/rfc10027.html#section-2) and [OpenID4VP Final §14.2](https://openid.net/specs/openid-4-verifiable-presentations-1_0-final.html#section-14.2) (checked 2026-12-12).
+
 ## Open decisions
 
 Unresolved production work includes ecosystem trust/custody, tenant isolation, retention, RTO/RPO, public networking and seamless multi-cohort signing rotation. The implemented local profile, status policy, encrypted backups and disruptive recovery do not settle these production decisions. Production use is outside current readiness claims.

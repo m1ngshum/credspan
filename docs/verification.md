@@ -41,7 +41,7 @@ SD-JWT VC draft 28 §§2.2.2.2 and 5.4 distinguish issuer-asserted types from me
 
 The issuer and signed status list use an Ed25519 key with the JOSE header `alg: EdDSA`. [RFC 9864 §§2.2 and 4.1.2](https://www.rfc-editor.org/rfc/rfc9864.html#section-4.1.2) deprecates that identifier and registers the fully specified `Ed25519` separately. Credspan advertises `EdDSA` in its issuer metadata for the tested profile. Under [OpenID4VP Final B.3.4](https://openid.net/specs/openid-4-verifiable-presentations-1_0-final.html#appendix-B.3.4) the [verifier metadata](../apps/api/src/runtime.ts) omits the optional `sd-jwt_alg_values` and advertises only `ES256` for `kb-jwt_alg_values`. The [local verifier](../apps/api/src/verification.ts) still checks each token's algorithm and type.
 
-Trust in this preview comes from local issuer configuration. OpenID Federation 1.0 Final defines a separate trust framework. Qualification remains limited to the local preview profile. [OpenID Federation 1.0 Final](https://openid.net/specs/openid-federation-1_0-final.html)
+Trust in this preview comes from local issuer configuration. [OpenID Federation 1.1 Final](https://openid.net/specs/openid-federation-1_1-final.html) separates the protocol-independent framework from protocol-specific rules. Credspan does not resolve federation trust chains.
 
 ## Durable concurrency and limits
 
