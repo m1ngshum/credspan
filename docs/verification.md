@@ -29,15 +29,17 @@ The implemented wire behavior is pinned by Credo 0.7.5, `@owf/token-status-list`
 
 Eager JSON and URL-encoded body parsing is limited to `POST /api/*` routes, so `GET /api/*`, `/status-lists/:cohort`, and `/verifier/{verifierId}/*` entity guards run before any body parsing regardless of unexpected `Content-Type` or malformed payloads. Mount-root (`/verifier`, `/verifier/`) and empty-segment (`/verifier//...`) requests are likewise rejected with `404` (`unknown_verifier`), `Cache-Control: no-store`, and `Referrer-Policy: no-referrer` before reaching Credo's router, and the 32 KiB body shield also covers the `/verifier` base mount (`413` `invalid_body` above 32 KiB). Active `/verifier/{verifierId}/*` requests reaching Credo's router (including `GET /verifier/{verifierId}/authorization-requests/:id` and arbitrary subpaths) discard unexpected request bodies up to 32 KiB (`413` `invalid_body` above 32 KiB) so Credo's internal parsers never fail before `verifierId` context setup and trigger `500` errors.
 
-References checked on **2026-12-08**.
+References checked on **2026-12-12**.
 
 | Reference | Published/current edition and supported boundary |
 | --- | --- |
-| SD-JWT | [RFC 9901](https://www.rfc-editor.org/rfc/rfc9901.html), a published standard; issuer signature, disclosure processing and required key binding are exercised for this lane. |
+| SD-JWT | [RFC 9901](https://www.rfc-editor.org/rfc/rfc9901.html), a Standards Track RFC. This profile requires key binding and exercises issuer signature and disclosure checks. |
 | SD-JWT VC | [Draft 28](https://www.ietf.org/archive/id/draft-ietf-oauth-sd-jwt-vc-28.html), dated 2026-11-30, is an Internet-Draft in the RFC Editor queue (`RFC Ed Queue`). [Datatracker](https://datatracker.ietf.org/doc/draft-ietf-oauth-sd-jwt-vc/) |
 | JWT Token Status List | [Draft 21](https://www.ietf.org/archive/id/draft-ietf-oauth-status-list-21.html), dated 2026-06-21, is an Internet-Draft in the RFC Editor queue. The qualified scope is the signed JWT and one-bit local status policy. [Datatracker](https://datatracker.ietf.org/doc/draft-ietf-oauth-status-list/) |
 
 SD-JWT VC draft 28 §§2.2.2.2 and 5.4 distinguish issuer-asserted types from metadata inheritance. The signed `vct` and `aka_vcts` assert credential types, while `extends` controls inheritance of Type Metadata. The preview requires the exact signed `vct` `urn:credspan:sandbox-membership` from a configured trusted issuer. HTTP integration tests accept that value and reject a different `vct` that carries the expected value only in `aka_vcts`. [Type inheritance in draft 28](https://www.ietf.org/archive/id/draft-ietf-oauth-sd-jwt-vc-28.html#section-5.4)
+
+The issuer and signed status list use an Ed25519 key with the JOSE header `alg: EdDSA`. [RFC 9864 §§2.2 and 4.1.2](https://www.rfc-editor.org/rfc/rfc9864.html#section-4.1.2) deprecates that identifier and registers the fully specified `Ed25519` separately. Credspan advertises `EdDSA` in its issuer metadata for the tested profile. Under [OpenID4VP Final B.3.4](https://openid.net/specs/openid-4-verifiable-presentations-1_0-final.html#appendix-B.3.4) the [verifier metadata](../apps/api/src/runtime.ts) omits the optional `sd-jwt_alg_values` and advertises only `ES256` for `kb-jwt_alg_values`. The [local verifier](../apps/api/src/verification.ts) still checks each token's algorithm and type.
 
 Trust in this preview comes from local issuer configuration. OpenID Federation 1.0 Final defines a separate trust framework. Qualification remains limited to the local preview profile. [OpenID Federation 1.0 Final](https://openid.net/specs/openid-federation-1_0-final.html)
 
@@ -51,4 +53,11 @@ The original one-attempt native verification claim still excludes concurrent/rep
 
 ## Validation
 
-`pnpm check`, `pnpm test:integration` and `pnpm test:storage` exercise real native crypto/PostgreSQL. Integration runs both the pinned, explicitly modified walt.id Wallet API v2 `1.2.1` peer regression (`apps/api/tests/integration.test.ts`) and the additive unmodified `waltid/wallet-api2:1.3.1` + `waltid/verifier-api2:1.3.1` qualification (`apps/api/tests/unmodified-waltid.test.ts`), not Credo as its own holder. Tests cover valid issuance/hold/selective presentation; actual HTTP replay, disclosure tampering, wrong-KB-key, wrong-`sd_hash`, and binding rejection; missing/unapproved/selective status; a foreign-key status token that spoofs the expected issuer; stale/unavailable/invalid-signature status; explicit empty trust; deadlines crossed during an awaited verification; independent-process index allocations/revocations; signed snapshots retaining every revocation; restart persistence; unavailable database denial; and unmodified `1.3.1` independent-verifier acceptance and revocation enforcement. Independent-verifier acceptance of Credspan-issued credentials does not relax Credspan's own local-issuer verification boundary. The peer build provenance and platform limits remain in [compatibility evidence](compatibility.md). Hosted CI is still required before merge.
+Run `pnpm check` for repository and unit checks. The Docker suites exercise native cryptography and PostgreSQL.
+
+- `pnpm test:integration` runs the [modified 1.2.1 regression](../apps/api/tests/integration.test.ts) and the [unmodified walt.id 1.3.1 wallet and verifier tests](../apps/api/tests/unmodified-waltid.test.ts). Both use real wallets for issuance, storage and selective presentation.
+- Credspan's verifier tests cover HTTP replay, disclosure tampering, the wrong holder key, incorrect `sd_hash`, binding failures and an empty trust list. Status cases include missing, unapproved or selectively disclosed status, a foreign signing key with the expected issuer, stale or unavailable status, invalid signatures and deadlines crossed during verification.
+- The unmodified verifier tests cover acceptance, replay, issuer trust and revocation. The isolated wrong-key and wrong-`sd_hash` tests exercise Credspan's verifier only. See the [participant matrix](compatibility.md#unmodified-waltid-131-qualification) for the configuration and limits.
+- `pnpm test:storage` and the integration tests cover cross-process allocation and revocation, signed snapshots retaining each revocation, restart persistence and denial when the database is unavailable.
+
+The unmodified verifier's acceptance of Credspan-issued credentials leaves Credspan's local issuer and allocation requirements in place. Hosted CI is still required before merge.

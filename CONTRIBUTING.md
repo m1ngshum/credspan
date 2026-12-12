@@ -1,6 +1,6 @@
 # Contributing
 
-Use Node 26.13.1 and pnpm 12.18.0. Run `pnpm install --frozen-lockfile` and `pnpm check` before opening a pull request. Keep exact direct dependency versions and commit the lockfile when dependencies are introduced. Do not add unused product scaffolding or private source material. Real Docker-backed compatibility checks run with `pnpm test:integration` after building the modified wallet peer as described in `vendor/waltid/README.md`.
+Use Node 26.13.1 and pnpm 12.18.0. Run `pnpm install --frozen-lockfile` and `pnpm check` before opening a pull request. Keep exact direct dependency versions and commit the lockfile when dependencies are introduced. Do not add unused product scaffolding or private source material. Build the [modified walt.id 1.2.1 wallet](vendor/waltid/README.md) before running `pnpm test:integration`. This Docker-backed command runs both the modified-wallet regression and the [unmodified walt.id 1.3.1 wallet and verifier tests](docs/compatibility.md#unmodified-waltid-131-qualification).
 
 Describe the concrete change, validation performed, limitations, and base/head commit SHAs. Follow the [role workflow](AGENTS.md) and [sequential roadmap](ROADMAP.md). A review is valid only for its recorded base/head; any later change needs review again. Retargeting or rebasing invalidates reviews. Merge only after the `ci` check passes and the current revision has a recorded review. Repository administrators remain responsible for enforcement; workflow prose is not branch protection.
 
