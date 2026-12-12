@@ -2,7 +2,7 @@
 
 Credspan's public introduction is a static site at **https://credspan.m1ngshum.com/**. It publishes only the files explicitly copied by `apps/site/build.mjs`. No API, management console code, repository contents, credentials or environment configuration are deployed. The console image is an actual disconnected synthetic-sandbox screenshot with no key or subject data.
 
-The homepage is separate from the local and private hosted synthetic credential sandboxes and does not qualify production credential operations. Its copy states the modified-wallet compatibility limits and links to the public source repository. Hosted sandbox access remains private. Links are limited to this page, the canonical source repository and the builder's public homepage.
+The homepage is separate from the local and private hosted synthetic credential sandboxes and does not qualify production credential operations. It distinguishes the modified 1.2.1 sandbox wallet from the [separate unmodified walt.id 1.3.1 tests](compatibility.md#unmodified-waltid-131-qualification) and links to the public source repository. Hosted sandbox access remains private. Links are limited to this page, the canonical source repository and the builder's public homepage.
 
 ## Build and review
 
