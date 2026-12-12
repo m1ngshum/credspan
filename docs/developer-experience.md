@@ -14,6 +14,8 @@ Enter the management key manually. It stays in memory and is checked on the firs
 
 Create a synthetic membership offer, copy its capability URL to your independent wallet, and check issuance status. Then create a memberId-only presentation request, give that exact URL to the wallet, and check the result. The console does not receive/present on the wallet's behalf or treat copying as completion. Offer/request URLs are short-lived capabilities: do not share them publicly. Revocation uses the stable issued credential ID and asks for confirmation; it is permanent and idempotent.
 
+The console checks the issuance session ID, credential ID and expiry against the offer. It checks each presentation result against the request ID and original deadline. The wallet can present a different eligible credential from the one shown in the issuance panel.
+
 A green result says **Accepted at last check**, with the check time, original proof time and fixed authorization deadline. It is never continuously fresh status or a fresh sign-in. The display stops showing accepted attributes when either known authorization/credential deadline passes. Refresh clears stale success before requesting a new result. A generic **Not accepted** does not identify its cause; it can reflect pending, denied, expired, revoked or unavailable state. A successful local revoke operation can separately say revoked. Historical proof time never changes during a refresh. Persisted receipt timestamps must be valid and bound to the original stored request deadline or the API fails closed.
 
 ## Independent Docker wallet URLs
@@ -78,7 +80,7 @@ pnpm example
 )
 ```
 
-The example creates synthetic membership, receives and presents it through the wallet, then revokes it. Look for `acceptedBeforeRevocation: true`, `acceptedAfterRevocation: false`, and `historicalProofPreserved: true` in the JSON result. The Compose wallet follows the returned canonical URLs through its network alias. Keep those URLs unchanged and leave the key in its private file.
+The example checks the wallet receipt and presentation, the completed issuance and the accepted member and credential IDs. It then checks revocation of that credential and denial for the same presentation with the original proof time and deadline. Look for `acceptedBeforeRevocation: true`, `acceptedAfterRevocation: false`, and `historicalProofPreserved: true` in the JSON result. The Compose wallet follows the returned canonical URLs through its network alias. Keep those URLs unchanged and leave the key in its private file.
 
 When finished, run `node ops/local.mjs down ./ops/local-state --apply` to stop the API, edge, database and optional wallet. The command retains the state and volumes.
 
@@ -96,4 +98,6 @@ Use `pnpm run doctor` to select the project's diagnostic script; `pnpm doctor` r
 
 Optional `CREDSPAN_API_URL` and `CREDSPAN_WALLET_URL` select loopback origins for the example. It creates synthetic membership through the generated SDK, has the independent wallet receive/present exact returned URLs, checks the result, revokes and confirms denial with preserved proof time. It prints only a stable credential ID and sanitized assertions; failures do not dump raw requests, credentials or keys. The example still requires correct canonical API URLs for the wallet. `pnpm run doctor` reports pinned Node, Docker engine, the peer's reviewed patch and OS package labels, and the loopback API contract (port 3000 by default, or `CREDSPAN_API_URL`); it never reads/prints database or management secrets.
 
-The CI definition adds the actual browser journey after the pinned peer build and retains the existing aggregate `ci` gate. Local results do not establish hosted CI acceptance; actual hosted checks remain required. New dependencies retain exact direct pins. A qualified child-only js-yaml security patch removes three initially introduced generator advisories; the fresh graph retains one high legacy PEX decoder finding. Codegen also accepts local JSON/internal references only. See [patch provenance](dependency-patches.md) and [dependency risks](compatibility.md). No blanket override, suppression or clean-audit claim is made.
+After building the SDK, `pnpm check` also runs the example against synthetic responses, including mismatched sessions, missing proof times and unsuccessful revocations. Hosted CI runs the real browser journey with the rebuilt peer and requires the aggregate `ci` check.
+
+Code generation accepts local JSON and internal references only. The [generator patch](dependency-patches.md) addressed three js-yaml advisories during its original qualification. See the [dated advisory reviews](dependency-patches.md#npm-and-upstream-advisory-coverage) and [dependency risks](compatibility.md#dependency-risks) for subsequent findings and their scope.

@@ -49,14 +49,17 @@ test('management success requires every field for the operation and result varia
   const timestamp = '2026-01-01T00:00:00.000Z';
   const issuance = { id: 'issue-1', credentialId, expiresAt: timestamp };
   const result = { id: 'presentation-1', checkedAt: timestamp };
-  const history = { ...result, verifiedAt: timestamp, authorizationExpiresAt: timestamp };
+  const deadline = '2026-01-01T00:05:00.000Z';
+  const history = { ...result, verifiedAt: timestamp, authorizationExpiresAt: deadline };
+  const validateStatus = (data: unknown) => isIssuanceStatus(data, { ...issuance, offer: 'offer' });
+  const validateResult = (data: unknown) => isPresentationResult(data, { id: result.id, request: 'request', expiresAt: deadline });
   const cases = [
     { scope: 'issue', validate: isIssuance, valid: { ...issuance, offer: 'https://example.test/offer' }, invalid: { expiresAt: '0' } },
-    { scope: 'issuance-status', validate: isIssuanceStatus, valid: { ...issuance, state: 'OfferCreated', tokenConsumed: false, credentialAttempted: false }, invalid: { tokenConsumed: 'false' } },
+    { scope: 'issuance-status', validate: validateStatus, valid: { ...issuance, state: 'OfferCreated', tokenConsumed: false, credentialAttempted: false }, invalid: { tokenConsumed: 'false' } },
     { scope: 'request', validate: isPresentation, valid: { id: result.id, request: 'https://example.test/request', expiresAt: timestamp }, invalid: { request: '' } },
-    { scope: 'result', validate: isPresentationResult, valid: { ...result, accepted: false }, invalid: { accepted: 'false' } },
-    { scope: 'result', validate: isPresentationResult, valid: { ...history, accepted: false }, invalid: { verifiedAt: null } },
-    { scope: 'result', validate: isPresentationResult, valid: { ...history, accepted: true, credentialId, memberId: 'member-1', expiresAt: timestamp }, invalid: { memberId: 1 } },
+    { scope: 'result', validate: validateResult, valid: { ...result, accepted: false }, invalid: { accepted: 'false' } },
+    { scope: 'result', validate: validateResult, valid: { ...history, accepted: false }, invalid: { verifiedAt: null } },
+    { scope: 'result', validate: validateResult, valid: { ...history, accepted: true, credentialId, memberId: 'member-1', expiresAt: deadline }, invalid: { memberId: 1 } },
     { scope: 'revoke', validate: validateRevocation, valid: { credentialId, revoked: true }, invalid: { credentialId: 'credential-2' } },
   ];
   for (const { scope, validate, valid, invalid } of cases) {
@@ -84,4 +87,33 @@ test('empty successful revocation responses from the SDK cannot confirm revocati
     const result = await connection.run('revoke', signal => revokeCredential({ client: connection.client, signal, path: { id: credentialId }, body: {} }), validateRevocation);
     assert.deepEqual(result, expected);
   }
+});
+
+test('status and presentation reads must match the original session and deadlines', async t => {
+  const connection = new Connection('synthetic', 'http://localhost');
+  t.after(() => connection.close());
+  const expiresAt = '2026-01-01T01:00:00.000Z';
+  const issued = { id: 'issue-1', credentialId, expiresAt, offer: 'offer' };
+  const status = { id: issued.id, credentialId, expiresAt, state: 'Completed', tokenConsumed: true, credentialAttempted: true };
+  const presentation = { id: 'request-1', request: 'request', expiresAt: '2026-01-01T00:05:00.000Z' };
+  const pending = { id: presentation.id, checkedAt: '2026-01-01T00:02:00.000Z', accepted: false };
+  const denied = { ...pending, verifiedAt: '2026-01-01T00:01:00.000Z', authorizationExpiresAt: presentation.expiresAt };
+  const accepted = { ...denied, accepted: true, credentialId: 'independent-credential', memberId: 'member', expiresAt };
+  const read = async (data: unknown, issuance = false) => (await connection.run<unknown>('read',
+    async () => ({ data, response: new Response() }),
+    issuance ? value => isIssuanceStatus(value, issued) : value => isPresentationResult(value, presentation))).kind;
+
+  assert.equal(await read(status, true), 'success');
+  for (const patch of [{ id: 'issue-2' }, { credentialId: 'other' }, { expiresAt: presentation.expiresAt }]) {
+    assert.equal(await read({ ...status, ...patch }, true), 'invalid-response');
+  }
+  for (const result of [pending, denied, accepted]) {
+    assert.equal(await read(result), 'success');
+    assert.equal(await read({ ...result, id: 'request-2' }), 'invalid-response');
+    if ('verifiedAt' in result) assert.equal(await read({ ...result, authorizationExpiresAt: expiresAt }), 'invalid-response');
+  }
+  assert.equal(await read({ ...denied, checkedAt: expiresAt }), 'success');
+  assert.equal(await read({ ...accepted, checkedAt: presentation.expiresAt }), 'invalid-response');
+  assert.equal(await read({ ...accepted, expiresAt: accepted.checkedAt }), 'invalid-response');
+  assert.equal(await read({ ...accepted, verifiedAt: presentation.expiresAt }), 'invalid-response');
 });
