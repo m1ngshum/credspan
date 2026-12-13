@@ -7,6 +7,20 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { stageGenerationWorkspace } from './generated-workspace.mjs';
 
+test('management OpenAPI reserves body parser errors for POST and retains GET validation errors', async () => {
+  const { paths } = JSON.parse(await readFile(new URL('../packages/sdk/openapi.json', import.meta.url), 'utf8'));
+  for (const path of ['/api/issuance-sessions/{id}', '/api/presentation-requests/{id}/result']) {
+    const responses = paths[path].get.responses;
+    assert.equal(responses[413], undefined, path);
+    assert.doesNotMatch(JSON.stringify(responses[400]), /invalid_body/, path);
+    assert.deepEqual(responses[400].content['application/json'].schema.required, ['message', 'statusCode'], path);
+  }
+  for (const { post } of Object.values(paths)) {
+    if (!post) continue;
+    for (const status of [400, 413]) assert.match(JSON.stringify(post.responses[status]), /invalid_body/);
+  }
+});
+
 test('generated drift checks preserve contributor edits and reject a linked output parent', async () => {
   const root = fileURLToPath(new URL('../', import.meta.url));
   const pnpm = process.env.npm_execpath;
