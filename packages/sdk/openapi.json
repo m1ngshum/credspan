@@ -372,49 +372,30 @@
             "description": ""
           },
           "400": {
-            "description": "",
             "content": {
               "application/json": {
                 "schema": {
-                  "oneOf": [
-                    {
-                      "type": "object",
-                      "additionalProperties": false,
-                      "properties": {
-                        "message": {
-                          "type": "string"
-                        },
-                        "error": {
-                          "type": "string"
-                        },
-                        "statusCode": {
-                          "type": "integer"
-                        }
-                      },
-                      "required": [
-                        "message",
-                        "statusCode"
-                      ]
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "message": {
+                      "type": "string"
                     },
-                    {
-                      "type": "object",
-                      "additionalProperties": false,
-                      "required": [
-                        "error"
-                      ],
-                      "properties": {
-                        "error": {
-                          "type": "string",
-                          "enum": [
-                            "invalid_body"
-                          ]
-                        }
-                      }
+                    "error": {
+                      "type": "string"
+                    },
+                    "statusCode": {
+                      "type": "integer"
                     }
+                  },
+                  "required": [
+                    "message",
+                    "statusCode"
                   ]
                 }
               }
-            }
+            },
+            "description": ""
           },
           "401": {
             "content": {
@@ -485,28 +466,6 @@
               }
             },
             "description": ""
-          },
-          "413": {
-            "description": "Local deployment boundary rejection",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "additionalProperties": false,
-                  "required": [
-                    "error"
-                  ],
-                  "properties": {
-                    "error": {
-                      "type": "string",
-                      "enum": [
-                        "invalid_body"
-                      ]
-                    }
-                  }
-                }
-              }
-            }
           },
           "421": {
             "description": "Local deployment boundary rejection",
@@ -1224,49 +1183,30 @@
             "description": ""
           },
           "400": {
-            "description": "",
             "content": {
               "application/json": {
                 "schema": {
-                  "oneOf": [
-                    {
-                      "type": "object",
-                      "additionalProperties": false,
-                      "properties": {
-                        "message": {
-                          "type": "string"
-                        },
-                        "error": {
-                          "type": "string"
-                        },
-                        "statusCode": {
-                          "type": "integer"
-                        }
-                      },
-                      "required": [
-                        "message",
-                        "statusCode"
-                      ]
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "message": {
+                      "type": "string"
                     },
-                    {
-                      "type": "object",
-                      "additionalProperties": false,
-                      "required": [
-                        "error"
-                      ],
-                      "properties": {
-                        "error": {
-                          "type": "string",
-                          "enum": [
-                            "invalid_body"
-                          ]
-                        }
-                      }
+                    "error": {
+                      "type": "string"
+                    },
+                    "statusCode": {
+                      "type": "integer"
                     }
+                  },
+                  "required": [
+                    "message",
+                    "statusCode"
                   ]
                 }
               }
-            }
+            },
+            "description": ""
           },
           "401": {
             "content": {
@@ -1337,28 +1277,6 @@
               }
             },
             "description": ""
-          },
-          "413": {
-            "description": "Local deployment boundary rejection",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "additionalProperties": false,
-                  "required": [
-                    "error"
-                  ],
-                  "properties": {
-                    "error": {
-                      "type": "string",
-                      "enum": [
-                        "invalid_body"
-                      ]
-                    }
-                  }
-                }
-              }
-            }
           },
           "421": {
             "description": "Local deployment boundary rejection",

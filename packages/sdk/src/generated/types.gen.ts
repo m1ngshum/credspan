@@ -81,8 +81,6 @@ export type GetPresentationResultErrors = {
         message: string;
         error?: string;
         statusCode: number;
-    } | {
-        error: 'invalid_body';
     };
     401: {
         error: 'unauthorized';
@@ -97,12 +95,6 @@ export type GetPresentationResultErrors = {
         message: string;
         error?: string;
         statusCode: number;
-    };
-    /**
-     * Local deployment boundary rejection
-     */
-    413: {
-        error: 'invalid_body';
     };
     /**
      * Local deployment boundary rejection
@@ -300,8 +292,6 @@ export type GetIssuanceStatusErrors = {
         message: string;
         error?: string;
         statusCode: number;
-    } | {
-        error: 'invalid_body';
     };
     401: {
         error: 'unauthorized';
@@ -316,12 +306,6 @@ export type GetIssuanceStatusErrors = {
         message: string;
         error?: string;
         statusCode: number;
-    };
-    /**
-     * Local deployment boundary rejection
-     */
-    413: {
-        error: 'invalid_body';
     };
     /**
      * Local deployment boundary rejection
