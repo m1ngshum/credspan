@@ -36,11 +36,12 @@ Schema version 2 introduces the external generation and managed cohort namespace
 
 ## Backup and disruptive recovery
 
-Run this from the repository root with the original project still present. The new target directory/name must not already exist; keep the original state, control directory and protected backup key. The example intentionally reuses the canonical port only after fencing/stopping the source.
+Run the entire block from the repository root with the original project still present. Choose unused paths for the generation record and archive, and an unused recovery directory and project name. Keep the original state, control directory and protected backup key. The subshell stops if backup publication fails. Recovery starts only after the source is successfully fenced and stopped, so the target can reuse the canonical port.
 
 ```sh
+(
 # Record the generation belonging to this archive before advancing the fence.
-node --input-type=module <<'JS'
+node --input-type=module <<'JS' || exit "$?"
 import { readFile, writeFile } from 'node:fs/promises';
 import { load, backup, withLock } from './ops/local.mjs';
 const source = await load('./ops/local-state');
@@ -50,7 +51,7 @@ await withLock(source, 'backup', async () => {
   await backup(source, '/private/tmp/credspan-backup.enc');
 });
 JS
-node ops/local.mjs fence ./ops/local-state --apply
+node ops/local.mjs fence ./ops/local-state --apply || exit "$?"
 
 # Explicit preparation/apply using the same tested helper as the CLI.
 node --input-type=module <<'JS'
@@ -68,7 +69,10 @@ const generation = (await readFile('/private/tmp/credspan-backup.generation', 'u
 await recover(target, '/private/tmp/credspan-backup.enc',
   join(source.directory, 'secrets/backup_key'), generation);
 JS
+)
 ```
+
+If the block fails, stop and inspect the source and any files already created. The generation record is written before export and does not prove that a backup was published. Do not run the remaining commands separately.
 
 The initializer accepts explicit local name/port/control-directory options; the CLI's simple init uses fixed defaults. Recovery refuses an existing target database. Copy only the original store wrapping key into the target's validated secret file. Keep the backup decryption key separate from its archive. Never copy an old control generation file or runtime database password. If preparation or maintenance fails, retain the private state and inspect the fenced condition; do not rerun initialization over an existing target or reset the generation.
 
