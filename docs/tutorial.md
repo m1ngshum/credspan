@@ -15,6 +15,8 @@ The issuer signs the claims, the holder stores the credential and presents selec
 
 Paste this entire block in a POSIX-compatible shell. The existing operations helper starts the wallet in the same Compose project and discovers its assigned loopback port. The bounded retry only polls the wallet's read-only liveness endpoint. The block stops on failure and keeps the connection variables scoped to the example.
 
+During wallet startup, the liveness check may print `curl: (52) Empty reply from server` or a `curl: (22)` error with HTTP 503 before a retry succeeds. Wait for the doctor output and final JSON result, and see [troubleshooting](#troubleshooting) if the block exits with an error.
+
 ```sh
 (
 set -eu
