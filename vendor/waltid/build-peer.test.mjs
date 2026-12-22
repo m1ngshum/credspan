@@ -46,7 +46,7 @@ test('actual peer builder consumes qualified distribution on warm path, rebuilds
       const dockerfile = await readFile(join(args.at(-1), 'Dockerfile'), 'utf8');
       const packages = dockerfile.match(/install -y --no-install-recommends (.+?) &&/)?.[1];
       assert.ok(packages);
-      assert.ok(packages.split(' ').includes('perl-base=5.40.1-7ubuntu0.6'));
+      assert.ok(packages.split(' ').includes('perl-base=5.40.1-7ubuntu0.7'));
       assert.ok(hostedDockerfile.includes(`install -y --no-install-recommends ${packages} &&`), 'hosted and local wallet package pins must match');
       assert.deepEqual(readGlibcPins(packages), glibcPins, 'local peer glibc pins');
       assert.ok(dockerfile.split('\n').includes(`LABEL credspan.os.packages="${packages}"`));
