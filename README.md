@@ -12,6 +12,12 @@ People should hold their own credentials and choose what to share. Open standard
 
 Credspan is an open-source credential platform in developer preview for local development with synthetic data. The [hosted sandbox](docs/hosted-sandbox.md) is private, restricted to its single owner and limited to synthetic data. Credspan is not a general-purpose holder app or ready for production. The **synthetic membership** lane uses NestJS/Express, Credo and native Askar backed by PostgreSQL to demonstrate OID4VCI 1.0 issuance and OID4VP 1.0 DCQL presentation verification.
 
+## Quick start
+
+[Start the local sandbox](docs/getting-started.md), then [issue, verify and revoke your first synthetic membership credential](docs/tutorial.md) with the TypeScript SDK and modified walt.id Wallet API v2 1.2.1.
+
+## Capabilities and compatibility
+
 The local qualification uses digest-pinned, unmodified `waltid/wallet-api2:1.3.1` and `waltid/verifier-api2:1.3.1`. The isolated Docker fixture configures loopback HTTP, fetch guard host allowlists, wallet SQLite persistence and single-attempt encrypted verifier sessions with explicit issuer, credential status and proof policies. The wallet receives a Credspan-issued credential and discloses `memberId` without `name` when presenting to Credspan and to the configured walt.id verifier. Both verifiers reject the revoked credential. See the [exact image digests, configuration, test results and limits](docs/compatibility.md#unmodified-waltid-131-qualification). The [modified walt.id Wallet API v2 1.2.1 peer](vendor/waltid/README.md) remains covered by a separate regression suite.
 
 The sandbox now exposes [authenticated membership issuance APIs](docs/issuance.md) with bounded attributes, stable credential IDs, server-controlled expiry and durable one-attempt redemption. The fixed profile now includes [authenticated presentation requests/results and signed status/revocation](docs/verification.md) for the local managed membership cohort. A [local React console, management OpenAPI contract and generated TypeScript SDK](docs/developer-experience.md) exercise those same APIs. A [bounded local Compose/Caddy operations slice](docs/operations.md) adds explicit provisioning, restricted runtime roles, encrypted backup/recovery and cohort retirement. An [optional bounded local MCP slice](docs/local-mcp.md) adds diagnostics, nonsecret proposals and explicitly opted-in isolated synthetic tests; production MCP remains later work. The hosted profile adds Cloudflare Access, private Railway ingress and native TLS PostgreSQL on Supabase; its [residual image findings and acceptance limits](SECURITY.md) remain explicit. No private third-party implementation is included.
@@ -22,7 +28,7 @@ The [public homepage](https://credspan.m1ngshum.com/) introduces the project; [h
 
 ## Development
 
-Use Node.js **26.13.1** and pnpm **12.18.0**:
+To check changes to Credspan itself, use Node.js **26.13.1** and pnpm **12.18.0**.
 
 ```sh
 pnpm install --frozen-lockfile
