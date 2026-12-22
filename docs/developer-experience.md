@@ -49,40 +49,7 @@ Commit both contract and generated changes. `pnpm check` regenerates into a temp
 
 ### From the local Compose sandbox
 
-Follow [Build, check and explicitly apply](operations.md#build-check-and-explicitly-apply) through `up` using the default `./ops/local-state` project. The Compose edge serves the API on loopback port 8080. The SDK example requires the modified wallet. Start its optional service in the same project and discover its assigned loopback port. Run these commands from the repository root with `curl` 7.71.0 or later:
-
-```sh
-(
-set -eu
-wallet_endpoint=$(node --input-type=module <<'JS'
-import assert from 'node:assert/strict';
-import { compose, load, withLock } from './ops/local.mjs';
-
-const project = await load('./ops/local-state');
-await withLock(project, 'start', async () => {
-  compose(project, ['--profile', 'holder', 'up', '-d', '--wait', 'wallet']);
-  const endpoint = compose(project, ['--profile', 'holder', 'port', 'wallet', '7006']);
-  assert.match(endpoint, /^127\.0\.0\.1:[0-9]+$/, 'Expected a loopback wallet endpoint');
-  console.log(endpoint);
-});
-JS
-)
-curl --noproxy '*' --fail --silent --show-error --output /dev/null \
-  --retry 30 --retry-all-errors --retry-delay 1 --retry-max-time 30 --max-time 2 \
-  "http://${wallet_endpoint}/livez"
-
-export CREDSPAN_API_URL=http://127.0.0.1:8080
-export CREDSPAN_WALLET_URL="http://${wallet_endpoint}"
-export CREDSPAN_HOSTED_SANDBOX=0
-export MANAGEMENT_API_KEY_FILE="$PWD/ops/local-state/secrets/management_key"
-pnpm run doctor
-pnpm example
-)
-```
-
-The example checks the wallet receipt and presentation, the completed issuance and the accepted member and credential IDs. It then checks revocation of that credential and denial for the same presentation with the original proof time and deadline. Look for `acceptedBeforeRevocation: true`, `acceptedAfterRevocation: false`, and `historicalProofPreserved: true` in the JSON result. The Compose wallet follows the returned canonical URLs through its network alias. Keep those URLs unchanged and leave the key in its private file.
-
-When finished, run `node ops/local.mjs down ./ops/local-state --apply` to stop the API, edge, database and optional wallet. The command retains the state and volumes.
+[Set up the local sandbox](getting-started.md), then [start the Compose wallet and run the SDK example](tutorial.md#run-the-sdk-example). The tutorial walks through verification, revocation and stopping the services.
 
 ### From a manually started API and wallet
 
