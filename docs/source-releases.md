@@ -1,8 +1,8 @@
 # Public source previews
 
-The first release candidate is **v0.1.0-preview.1**. Distribute one source archive and its manifest through GitHub Releases. Use `v0.MINOR.PATCH-preview.N` tags and mark every preview as a pre-release. The source archive is architecture-neutral. Its runtime and deployment limits are still those in [compatibility](compatibility.md) and [security](../SECURITY.md). Any later stable version or prebuilt image needs its own scope and qualification.
+The first preview was **v0.1.0-preview.1**. Distribute one source archive and its manifest through GitHub Releases. Use `v0.MINOR.PATCH-preview.N` tags and mark every preview as a pre-release. The source archive is architecture-neutral. Its runtime and deployment limits are still those in [compatibility](compatibility.md) and [security](../SECURITY.md). Any later stable version or prebuilt image needs its own scope and qualification.
 
-GitHub Releases keeps versioned notes, the immutable tag, and the reviewed files together. GHCR would be the natural place to evaluate container distribution if adopters need a prebuilt image. Docker Hub would add a second registry to maintain and verify, so defer it until there is a distinct need. This process distributes no API or wallet images, npm packages, deployment bundle, or compiled binaries. It leaves the [private artifact workflow](operations.md) separate.
+GitHub Releases keeps versioned notes, the immutable tag, and the reviewed files together. GHCR would be the natural place to evaluate container distribution if adopters need a prebuilt image. Docker Hub would add a second registry to maintain and verify, so defer it until there is a distinct need. This process distributes no API or wallet images, npm packages, deployment bundle, or compiled binaries.
 
 ## Prepare and review
 
@@ -35,16 +35,49 @@ cmp "$scratch/downloaded.tar" "$scratch/expected.tar"
 
 Stop if any check fails. For a local packaging dry run, run `node ops/source-preview.mjs "$version" "$commit" "$output"` from the checkout at the exact commit, using a new output directory. Local packaging verifies source identity but does not check hosted CI or generate a release attestation. The source archive is for inspection. Clone the canonical Git tag for the developer setup because the build and checks require Git metadata.
 
-## Promote the reviewed bytes
+## Qualify and optionally attest the reviewed source
 
-First verify that immutable releases are enabled, `main` is protected, and the intended tag is unused. Restrict release and tag authority to maintainers. A human maintainer publishes only after explicit approval of the exact version, SHA, archive hash, notes and GitHub destination. Tag creation is part of that approval because a tag is visible even before release publication. The candidate workflow cannot publish. Use existing maintainer authentication with no additional long-lived release credential.
+[Source qualification](../.github/workflows/release-artifacts.yml) stays **manually disabled**. Activation, a run and public attestation each require separate authorization. It has no release or tag permission. Do not enable it to work around a hold. Keep the read-only preparation workflow separate.
 
-After approval, in a trusted checkout of the canonical repository, create an annotated tag at the approved commit and push just that ref. Use absolute paths to the approved files when creating the draft.
+1. From the retained files record SHA-256 for the archive, manifest and final public notes, in that order. Use only public inputs. After activation approval the repository owner can dispatch from current protected public `main` with `version`, `commit` and those three hex digests as `archive`, `manifest` and `notes`. Leave `attest` off and `approval` blank for qualification. Reruns are refused. The latest exact push CI and required `ci` job must pass. Only a successful empty matching-refs response counts as unused, so even a longer existing tag with this prefix stops the run.
+2. Review the successful run and [image checks](operations.md). Resolve blocking findings first. The archive must reproduce byte-for-byte with its manifest. To inspect the source SBOM locally, set the same five values in uppercase environment variables, set `GITHUB_SHA` to the commit and use a new private `RUNNER_TEMP`. Put copies of both reviewed files under `$RUNNER_TEMP/preview/`. Run `GITHUB_OUTPUT=/dev/null node scripts/check-release.mjs inventory` in that exact checkout. Review `$RUNNER_TEMP/source.spdx.json` for contents, licenses, advisories and privacy. Compare the printed line with the qualification output. It binds the repository, version, commit, three file digests and SHA-256 of the compact source SPDX JSON excluding only Syft's generated timestamp and document namespace. A mismatch stops promotion. The inventory describes detectable source dependencies, not installed runtime contents.
+3. Only after explicit authorization for **public attestations**, the repository owner posts the exact single line beginning `Approve public source attestations only` as a public commit comment on that SHA. No private evidence belongs there. The owner dispatches again with identical inputs, the numeric comment ID in `approval` and `attest` enabled. The read-only job checks the approval. A separate job reproduces the subject, checks the source inventory against the approval and rechecks the owner comment, main, tag and CI before each write. It uses GitHub OIDC for public SLSA provenance and SPDX attestations on the **archive alone**. The comment remains usable for those exact inputs while valid. Withdraw it when finished. Public attestations and transparency entries can persist even on partial failure. Stop and inspect before considering another run.
+4. Verify both predicates against the reviewed archive before promotion and again against the anonymous download. Use the reviewed SHA and compare the signed SPDX inventory to the reviewed one.
 
 ```sh
 (
 set -eu
 repo=m1ngshum/credspan
+for predicate in https://slsa.dev/provenance/v1 https://spdx.dev/Document/v2.3; do
+  gh attestation verify "$archive" --repo "$repo" --predicate-type "$predicate" \
+    --signer-workflow "$repo/.github/workflows/release-artifacts.yml" \
+    --source-ref refs/heads/main --source-digest "$commit" --deny-self-hosted-runners
+done
+)
+```
+
+Checked 2026-12-23 against the [attestation guide](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/use-artifact-attestations), [verification CLI](https://cli.github.com/manual/gh_attestation_verify), [branches](https://docs.github.com/en/rest/branches/branches), [refs](https://docs.github.com/en/rest/git/refs) and [commit comments](https://docs.github.com/en/rest/commits/comments). Verified release tags and action inputs for [checkout v7.0.1](https://github.com/actions/checkout/tree/3d3c42e5aac5ba805825da76410c181273ba90b1), [setup-node v7.2.0](https://github.com/actions/setup-node/tree/8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce) and [attest v4.2.2](https://github.com/actions/attest/tree/1e69f48acb82d1966a394da916b4c1698aa569d6). Storage records and registry pushes are off.
+
+## Promote the reviewed bytes
+
+Attestation approval grants no publication authority. Recheck the current protected main SHA, passing exact push CI, all three file digests and unused tag immediately before tag creation. Stop on drift, missing evidence or failed checks.
+
+First verify that immutable releases are enabled, `main` is protected, and the intended tag is unused. Restrict release and tag authority to maintainers. A human maintainer publishes only after explicit approval of the exact version, SHA, archive hash, notes and GitHub destination. Tag creation is part of that approval because a tag is visible even before release publication. The candidate workflow cannot publish. Use existing maintainer authentication with no additional long-lived release credential.
+
+After approval, in a trusted checkout of the canonical repository, create an annotated tag at the approved commit and push just that ref. Use absolute paths to the approved files when creating the draft. Set `archive_sha256`, `manifest_sha256` and `notes_sha256` from the approval record. Confirm both fetch and push URLs for `origin` identify this repository.
+
+```sh
+(
+set -eu
+repo=m1ngshum/credspan
+: "${commit:?}" "${version:?}" "${archive_sha256:?}" "${manifest_sha256:?}" "${notes_sha256:?}"
+main=$(gh api "repos/$repo/branches/main" --jq 'select(.protected == true) | .commit.sha')
+test "$main" = "$commit"
+tags=$(git ls-remote --tags origin "refs/tags/$version")
+test -z "$tags"
+test "$(shasum -a 256 "$approved_directory/credspan-${version}.tar.gz" | cut -d ' ' -f 1)" = "$archive_sha256"
+test "$(shasum -a 256 "$approved_directory/source-preview.json" | cut -d ' ' -f 1)" = "$manifest_sha256"
+test "$(shasum -a 256 "$approved_notes" | cut -d ' ' -f 1)" = "$notes_sha256"
 git tag -a "$version" "$commit" -m "Credspan $version"
 git push origin "refs/tags/$version"
 test "$(git ls-remote --tags origin "refs/tags/$version^{}" | cut -f 1)" = "$commit"

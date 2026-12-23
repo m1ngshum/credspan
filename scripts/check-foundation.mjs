@@ -30,17 +30,41 @@ export function checkWorkflow(text) {
   checkActionPins(text);
 }
 
-export function checkPrivateArtifactWorkflow(text) {
-  assert.match(text, /on:\n  workflow_dispatch:/);
-  assert.match(text, /permissions:\n  contents: read\n/);
-  assert.match(text, /environment: private-release/);
-  for (const job of ['artifacts', 'sign']) {
-    const block = text.split(`\n  ${job}:\n`)[1]?.split(/\n  [a-z]+:\n/)[0] ?? '';
-    assert.match(block, /(?:^|\n)    if: github\.event\.repository\.private == true && github\.ref == 'refs\/heads\/main'\n/, `${job} must stay private and main-only`);
+export function checkReleaseWorkflow(text) {
+  checkActionPins(text);
+  assert.match(text, /\non:\n  workflow_dispatch:\n/);
+  assert.match(text, /\n      attest:\n        description: [^\n]+\n        type: boolean\n        default: false\npermissions: \{\}\nconcurrency:\n  group: credspan-source-attestation\n  cancel-in-progress: false\n/);
+  assert.doesNotMatch(text, /secrets\b|environment:|continue-on-error|write-all|push-to-registry|docker push|gh release|git push/i);
+  const [header, jobs] = text.split('\njobs:\n');
+  assert.deepEqual(header.split('permissions:')[0].match(/^  \S.*$/gm), ['  workflow_dispatch:']);
+  assert.deepEqual(jobs.match(/^  [\w-]+:/gm), ['  qualify:', '  attest:']);
+  const [qualify, attest] = jobs.split('\n  attest:\n');
+  const guard = "github.repository == 'm1ngshum/credspan' && github.event.repository.visibility == 'public' && github.ref == 'refs/heads/main' && github.ref_protected && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.run_attempt == 1";
+  assert.ok(qualify.startsWith(`  qualify:\n    if: ${guard}\n`));
+  assert.ok(attest.startsWith(`    needs: qualify\n    if: ${guard} && inputs.attest && inputs.approval != ''\n`));
+  for (const job of [qualify, attest]) {
+    assert.match(job, /    runs-on: ubuntu-24\.04\n    timeout-minutes: \d+\n    permissions:\n      contents: read\n      actions: read\n/);
+    assert.match(job, /actions\/checkout@[a-f0-9]{40}[^\n]*\n        with:\n          persist-credentials: false\n/);
+    assert.match(job, /package-manager-cache: false\n/);
   }
-  assert.doesNotMatch(text, /pull_request|packages: write|contents: write|id-token: write|docker push|gh release/);
-  for (const match of text.matchAll(/uses:\s*(\S+)/g)) assert.match(match[1], /^actions\/[\w.-]+@[a-f0-9]{40}$/);
-  for (const match of text.matchAll(/secrets\.([A-Z_]+)/g)) assert.ok(['COSIGN_PRIVATE_KEY', 'COSIGN_PASSWORD'].includes(match[1]));
+  assert.deepEqual(text.match(/^ +(?:- )?if:.*$/gm)?.filter(line => !line.startsWith('    if: ')), ['      - if: inputs.attest']);
+  assert.doesNotMatch(qualify, /\bwrite\b/);
+  assert.deepEqual(text.match(/^.*\bwrite\b.*$/gm), ['      id-token: write', '      attestations: write']);
+  assert.deepEqual([...text.matchAll(/uses: (\S+)@/g)].map(m => m[1]), ['actions/checkout', 'actions/setup-node', 'actions/checkout', 'actions/setup-node', 'actions/attest', 'actions/attest']);
+  const commands = job => [...job.matchAll(/run: (.*)/g)].map(m => m[1]);
+  const check = mode => 'node scripts/check-release.mjs ' + mode;
+  assert.deepEqual(commands(qualify), [check('prepare'), check('inventory'), check('recheck'), 'node ops/build.mjs', check('image')]);
+  assert.match(qualify, /- if: inputs\.attest\n        run: node scripts\/check-release\.mjs recheck/);
+  assert.deepEqual(commands(attest), [check('approve'), check('recheck')]);
+  const steps = attest.split('uses: actions/attest@');
+  assert.ok(steps[0].includes(check('approve')) && steps[1].includes(check('recheck')));
+  for (const step of steps.slice(1)) {
+    assert.ok(step.includes('subject-path: ${{ runner.temp }}/preview/credspan-${{ env.VERSION }}.tar.gz\n'));
+    assert.ok(step.includes('create-storage-record: false\n'));
+  }
+  assert.doesNotMatch(attest, /predicate(?:-type|-path)?:|subject-(?:digest|name|checksums):/);
+  assert.doesNotMatch(steps[1], /sbom-path:/);
+  assert.ok(steps[2].includes('sbom-path: ${{ runner.temp }}/source.spdx.json\n'));
 }
 
 export function checkPngHeader(data, width, height, colorType) {
@@ -67,7 +91,7 @@ export function checkFoundation() {
   assert.match(read('LICENSE'), /Apache License\s+Version 2\.0, January 2004/);
   checkEnv(read('.env.example'));
   checkWorkflow(read('.github/workflows/ci.yml'));
-  checkPrivateArtifactWorkflow(read('.github/workflows/release-artifacts.yml'));
+  checkReleaseWorkflow(read('.github/workflows/release-artifacts.yml'));
   for (const file of tracked) {
     if (/^\.github\/workflows\/[^/]+\.ya?ml$/.test(file)) checkActionPins(read(file));
     assert.ok(!/(^|\/)\.env(?:\.|$)/.test(file) || file === '.env.example', `Forbidden environment file: ${file}`);
