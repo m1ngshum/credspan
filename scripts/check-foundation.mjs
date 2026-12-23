@@ -17,6 +17,10 @@ export function checkOperatorMetadata(text) {
   assert.doesNotMatch(text, /(?:--site\s+|(?:project|site|team|zone|rule|entrypoint|deployment)[ _-]?id\s*[:=]\s*`?)(?:[a-f0-9]{32}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})\b/i, 'Keep actual provider identifiers private');
 }
 
+export function checkSecret(file, text) {
+  if (/-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|\b(?:ghp_|github_pat_)[A-Za-z0-9_]{20,}|\bAKIA[A-Z0-9]{16}\b/.test(text)) assert.fail(`Possible secret: ${file}`);
+}
+
 export function checkActionPins(text) {
   for (const match of text.matchAll(/uses:\s*(\S+)/g)) {
     assert.match(match[1], /^[\w.-]+\/[\w./-]+@[a-f0-9]{40}$/, 'Pin workflow actions to full commit SHAs');
@@ -99,7 +103,7 @@ export function checkFoundation() {
     if (!/\.(?:png|jpg|jpeg|gif|ico)$/i.test(file)) {
       const text = read(file);
       try { checkOperatorMetadata(text); } catch { assert.fail(`Possible private operator metadata: ${file}; inspect privately without logging the value`); }
-      assert.doesNotMatch(text, /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|\b(?:ghp_|github_pat_)[A-Za-z0-9_]{20,}|\bAKIA[A-Z0-9]{16}\b/, `Possible secret: ${file}`);
+      checkSecret(file, text);
       if (file.endsWith('.md')) for (const match of text.matchAll(/\]\(([^)]+)\)/g)) {
         const target = match[1];
         if (/^(?:https?:|#)/.test(target)) continue;

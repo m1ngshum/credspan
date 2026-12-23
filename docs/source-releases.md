@@ -42,16 +42,31 @@ Stop if any check fails. For a local packaging dry run, run `node ops/source-pre
 1. From the retained files record SHA-256 for the archive, manifest and final public notes, in that order. Use only public inputs. After activation approval the repository owner can dispatch from current protected public `main` with `version`, `commit` and those three hex digests as `archive`, `manifest` and `notes`. Leave `attest` off and `approval` blank for qualification. Reruns are refused. The latest exact push CI and required `ci` job must pass. Only a successful empty matching-refs response counts as unused, so even a longer existing tag with this prefix stops the run.
 2. Review the successful run and [image checks](operations.md). Resolve blocking findings first. The archive must reproduce byte-for-byte with its manifest. To inspect the source SBOM locally, set the same five values in uppercase environment variables, set `GITHUB_SHA` to the commit and use a new private `RUNNER_TEMP`. Put copies of both reviewed files under `$RUNNER_TEMP/preview/`. Run `GITHUB_OUTPUT=/dev/null node scripts/check-release.mjs inventory` in that exact checkout. Review `$RUNNER_TEMP/source.spdx.json` for contents, licenses, advisories and privacy. Compare the printed line with the qualification output. It binds the repository, version, commit, three file digests and SHA-256 of the compact source SPDX JSON excluding only Syft's generated timestamp and document namespace. A mismatch stops promotion. The inventory describes detectable source dependencies, not installed runtime contents.
 3. Only after explicit authorization for **public attestations**, the repository owner posts the exact single line beginning `Approve public source attestations only` as a public commit comment on that SHA. No private evidence belongs there. The owner dispatches again with identical inputs, the numeric comment ID in `approval` and `attest` enabled. The read-only job checks the approval. A separate job reproduces the subject, checks the source inventory against the approval and rechecks the owner comment, main, tag and CI before each write. It uses GitHub OIDC for public SLSA provenance and SPDX attestations on the **archive alone**. The comment remains usable for those exact inputs while valid. Withdraw it when finished. Public attestations and transparency entries can persist even on partial failure. Stop and inspect before considering another run.
-4. Verify both predicates against the reviewed archive before promotion and again against the anonymous download. Use the reviewed SHA and compare the signed SPDX inventory to the reviewed one.
+4. Verify both predicates against the reviewed archive before promotion and again against the anonymous download. Run this block in each directory containing the archive. Use the reviewed `version`, `commit` and `archive_sha256`. Set `approved_inventory` to the absolute path of the reviewed `source.spdx.json`. Compare every verified SPDX predicate as JSON, ignoring object key order and only the two generated fields from step 2.
 
 ```sh
 (
 set -eu
 repo=m1ngshum/credspan
+archive="credspan-${version}.tar.gz"
+digest=$(shasum -a 256 "$archive")
+test "${digest%% *}" = "${archive_sha256:?}"
+verified=$(mktemp)
+trap 'rm -f "$verified"' EXIT
 for predicate in https://slsa.dev/provenance/v1 https://spdx.dev/Document/v2.3; do
   gh attestation verify "$archive" --repo "$repo" --predicate-type "$predicate" \
     --signer-workflow "$repo/.github/workflows/release-artifacts.yml" \
-    --source-ref refs/heads/main --source-digest "$commit" --deny-self-hosted-runners
+    --source-ref refs/heads/main --source-digest "${commit:?}" --deny-self-hosted-runners \
+    --format json > "$verified"
+  jq -se --arg predicate "$predicate" --slurpfile approved "$approved_inventory" '
+    def inventory: del(.creationInfo.created, .documentNamespace);
+    ($approved | length == 1) and $approved[0].spdxVersion == "SPDX-2.3" and
+    length == 1 and (.[0] | type == "array" and length > 0) and
+    all(.[0][]; .verificationResult.statement |
+      .predicateType == $predicate and (.predicate | type == "object") and
+      ($predicate != "https://spdx.dev/Document/v2.3" or
+       (.predicate | inventory) == ($approved[0] | inventory)))
+  ' "$verified" >/dev/null
 done
 )
 ```
@@ -64,7 +79,7 @@ Attestation approval grants no publication authority. Recheck the current protec
 
 First verify that immutable releases are enabled, `main` is protected, and the intended tag is unused. Restrict release and tag authority to maintainers. A human maintainer publishes only after explicit approval of the exact version, SHA, archive hash, notes and GitHub destination. Tag creation is part of that approval because a tag is visible even before release publication. The candidate workflow cannot publish. Use existing maintainer authentication with no additional long-lived release credential.
 
-After approval, in a trusted checkout of the canonical repository, create an annotated tag at the approved commit and push just that ref. Use absolute paths to the approved files when creating the draft. Set `archive_sha256`, `manifest_sha256` and `notes_sha256` from the approval record. Confirm both fetch and push URLs for `origin` identify this repository.
+After approval, in a trusted checkout of the canonical repository, create an annotated tag at the approved commit and push just that ref. Use absolute paths to the approved files when creating the draft. Set `archive_sha256`, `manifest_sha256` and `notes_sha256` from the approval record. Confirm both fetch and push URLs for `origin` identify this repository. Supply `ci_read_token` privately as an unexported shell variable with read-only Actions access to this repository for the [exact CI check](../ops/release-gate.mjs). Use short-lived authentication, keep shell tracing off and never paste credentials into command history.
 
 ```sh
 (
@@ -75,9 +90,15 @@ main=$(gh api "repos/$repo/branches/main" --jq 'select(.protected == true) | .co
 test "$main" = "$commit"
 tags=$(git ls-remote --tags origin "refs/tags/$version")
 test -z "$tags"
-test "$(shasum -a 256 "$approved_directory/credspan-${version}.tar.gz" | cut -d ' ' -f 1)" = "$archive_sha256"
-test "$(shasum -a 256 "$approved_directory/source-preview.json" | cut -d ' ' -f 1)" = "$manifest_sha256"
-test "$(shasum -a 256 "$approved_notes" | cut -d ' ' -f 1)" = "$notes_sha256"
+check_digest() {
+  digest=$(shasum -a 256 "$1")
+  test "${digest%% *}" = "$2"
+}
+check_digest "$approved_directory/credspan-${version}.tar.gz" "$archive_sha256"
+check_digest "$approved_directory/source-preview.json" "$manifest_sha256"
+check_digest "$approved_notes" "$notes_sha256"
+GITHUB_REPOSITORY="$repo" GITHUB_REF=refs/heads/main GITHUB_SHA="$commit" \
+  GITHUB_TOKEN="${ci_read_token:?}" node ops/release-gate.mjs
 git tag -a "$version" "$commit" -m "Credspan $version"
 git push origin "refs/tags/$version"
 test "$(git ls-remote --tags origin "refs/tags/$version^{}" | cut -f 1)" = "$commit"
@@ -91,7 +112,7 @@ Confirm the remote peeled tag matches the approved commit (`git ls-remote --tags
 
 ## Verify and recover
 
-After publication, confirm the release is public, immutable and marked as a pre-release. Fetch both uploaded files anonymously from `https://github.com/m1ngshum/credspan/releases/download/$version/` with `curl -fsSL`, then repeat the manifest and archive checks. Compare with the approved hashes. Run `gh release verify "$version" --repo "$repo"` and `gh release verify-asset "$version" "$archive" --repo "$repo"`. Also verify `source-preview.json` with `gh release verify-asset`. Record the public URLs, tag, commit, digest, verification results and any remaining limitations. Use the uploaded, attested archive for verification, since GitHub also displays automatically generated source downloads.
+After publication, confirm the release is public, immutable and marked as a pre-release. Fetch both uploaded files anonymously from `https://github.com/m1ngshum/credspan/releases/download/$version/` with `curl -fsSL`, then repeat the manifest and archive checks. Compare with the approved hashes. Set `repo=m1ngshum/credspan` and run `gh release verify "$version" --repo "$repo"` and `gh release verify-asset "$version" "credspan-${version}.tar.gz" --repo "$repo"`. Also verify `source-preview.json` with `gh release verify-asset`. Record the public URLs, tag, commit, digest, verification results and any remaining limitations. Use the uploaded, attested archive for verification, since GitHub also displays automatically generated source downloads.
 
 If read-back or verification fails, pause promotion and investigate. Correct mistakes with a new reviewed preview number. Never retag or swap published bytes. Source preview rollback changes which code an operator chooses to run. It does not restore credential state. For recovery involving saved credentials use the [operations runbook](operations.md) before starting any older runtime.
 

@@ -1,12 +1,34 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { verifyManifest } from './artifacts.mjs';
+import { scanImage, verifyManifest } from './artifacts.mjs';
 import { requireReleaseCi } from './release-gate.mjs';
+test('Trivy ignores ambient suppression settings and scans all severities', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'credspan-scan-'));
+  const previous = process.env.TRIVY_SEVERITY;
+  try {
+    const scanner = join(directory, 'scanner.mjs'), output = join(directory, 'args.json');
+    await writeFile(scanner, `#!/usr/bin/env node
+      import { writeFileSync } from 'node:fs';
+      if (Object.keys(process.env).some(key => key.startsWith('TRIVY_'))) process.exit(1);
+      writeFileSync(process.argv[process.argv.indexOf('--output') + 1], JSON.stringify(process.argv.slice(2)));
+    `, { mode: 0o700 });
+    process.env.TRIVY_SEVERITY = 'LOW';
+    scanImage(scanner, 'image.tar', output, directory);
+    const args = JSON.parse(await readFile(output));
+    for (const flag of ['--config', '--ignorefile']) assert.equal(args[args.indexOf(flag) + 1], '');
+    assert.ok(!args.includes('--severity') && !args.includes('--ignore-unfixed'));
+  } finally {
+    if (previous === undefined) delete process.env.TRIVY_SEVERITY;
+    else process.env.TRIVY_SEVERITY = previous;
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test('signing rejects missing, tampered, interim or different-source artifact sets', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'credspan-manifest-'));
   try {

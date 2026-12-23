@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -10,6 +11,18 @@ import { checkActionPins, checkReleaseWorkflow, checkEnv, checkWorkflow, checkPn
 test('privacy checks reject common operator metadata without recording actual values', () => {
   for (const text of ['operator@' + 'gmail.com', 'https://' + 'a'.repeat(20) + '.supabase.co', 'credspan_owner.' + 'a'.repeat(20), 'zone_id: `' + 'a'.repeat(32) + '`', '--site ' + 'a'.repeat(8) + ('-' + 'a'.repeat(4)).repeat(3) + '-' + 'a'.repeat(12)]) assert.throws(() => checkOperatorMetadata(text));
   checkOperatorMetadata('operator@example.invalid https://<project-ref>.supabase.co --site "$NETLIFY_SITE_ID" keyless@distroless.iam.gserviceaccount.com');
+});
+
+test('secret failure reports the filename without printing the matched file', () => {
+  const marker = 'synthetic-file-content';
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import { readFileSync } from 'node:fs';
+    import { checkSecret } from './scripts/check-foundation.mjs';
+    checkSecret('fixture.txt', readFileSync(0, 'utf8'));
+  `], { encoding: 'utf8', input: marker + '\n-----BEGIN ' + 'PRIVATE KEY-----' });
+  assert.equal(result.status, 1);
+  assert.ok(result.stderr.includes('Possible secret: fixture.txt'));
+  assert.ok(!result.stderr.includes(marker));
 });
 
 test('sample environment permits only comments, empty values, and placeholders', () => {
@@ -111,11 +124,15 @@ test('release rejects changed archive, manifest, inventory or notes and malforme
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });
 
-test('release requires dated OS and language scans without blocking findings', () => {
-  const report = { CreatedAt: new Date().toISOString(), Results: [{ Class: 'os-pkgs' }, { Class: 'lang-pkgs' }] };
+test('release requires dated OS and Node package scans without blocking findings', () => {
+  const report = { CreatedAt: new Date().toISOString(), Results: [{ Class: 'os-pkgs' }, { Class: 'lang-pkgs', Type: 'node-pkg' }] };
   checkScan(report);
   assert.throws(() => checkScan(report, Date.now() + 3600000));
   assert.throws(() => checkScan({ ...report, Results: [] }));
+  assert.throws(() => checkScan({ ...report, Results: [report.Results[1]] }));
+  assert.throws(() => checkScan({ ...report, Results: [report.Results[0], { Class: 'lang-pkgs', Type: 'jar' }] }));
+  report.Results[1].Vulnerabilities = [{ Severity: 'LOW' }, { Severity: 'MEDIUM' }];
+  checkScan(report);
   for (const Severity of ['HIGH', 'CRITICAL', 'UNKNOWN', undefined]) {
     report.Results[1].Vulnerabilities = [{ Severity }];
     assert.throws(() => checkScan(report));

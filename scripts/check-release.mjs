@@ -66,7 +66,7 @@ export async function checkRelease(env, approval, request = fetch) {
 export function checkScan(report, now = Date.now()) {
   const age = now - Date.parse(report.CreatedAt);
   if (!(age >= 0 && age < 3600000) || !Array.isArray(report.Results) || !report.Results.some(result => result.Class === 'os-pkgs') ||
-      !report.Results.some(result => result.Class === 'lang-pkgs') ||
+      !report.Results.some(result => result.Class === 'lang-pkgs' && result.Type === 'node-pkg') ||
       !report.Results.every(result => (result.Vulnerabilities ?? []).every(v => ['LOW', 'MEDIUM'].includes(v.Severity))))
     throw Error('Missing, stale or blocking Trivy results. Review findings privately.');
 }
