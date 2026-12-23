@@ -15,7 +15,7 @@ COPY packages packages
 COPY docs/assets/brand docs/assets/brand
 RUN pnpm -r build && pnpm --filter @credspan/api deploy --prod --legacy /runtime
 
-FROM --platform=linux/amd64 gcr.io/distroless/nodejs26-debian13:nonroot@sha256:767ffb7e2ffa9f4280f1af7b99f7f0a1cafb79d0dcc0e0d3aba43843748008a5
+FROM --platform=linux/amd64 gcr.io/distroless/nodejs26-debian13:nonroot@sha256:a84242e747fbb5aaaa0180c273b6f7130ca34b3300082192ef58eea96089eb3c
 ENV PATH="/nodejs/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 ENTRYPOINT []
 ARG SOURCE_REVISION=unqualified

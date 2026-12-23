@@ -30,6 +30,12 @@ The runtime explicitly clears the upstream entrypoint and adds `/nodejs/bin` to 
 
 Exact source-bound SBOMs, **unfiltered** before/after scans, image IDs, signature qualification and full native/API/operations outcomes belong in PR evidence. The earlier package-instance counts above remain historical baseline evidence, not the new runtime's results. A smaller image is not proof that every component is fixed or that the application is production-ready. The patched legacy decoder versions still appear in raw vulnerability metadata; see [version-bound patch provenance](dependency-patches.md). Required hosted checks and exact-base/head review remain merge gates. Public deployment requires separate authorization and qualification.
 
+### Runtime refresh (2026-12-23)
+
+The [November 25 distroless snapshot](https://github.com/GoogleContainerTools/distroless/commit/d80a5ba65a6abbacd7f441962bdba2ab57e81379) updates Debian 13 libraries while keeping the same Node binary layer on amd64 and arm64. Both Dockerfiles and [the image inventory](../ops/images.json) pin the signed nonroot index. The [upstream support policy](https://github.com/GoogleContainerTools/distroless/blob/main/SUPPORT_POLICY.md) covers Node 26 LTS. The moving tag had already advanced to 26.15.1 on both architectures. A [Node upgrade](https://github.com/nodejs/node/blob/v26.15.1/doc/changelogs/CHANGELOG_V26.md) requires coordinated builder and project validation.
+
+Verify the signed index and both platform manifests, then run the built API image on each architecture. Check the exact Node version, module ABI, default nonroot identity, native storage, readiness and TLS rejection controls. The local deployment test checks the default image user separately because Compose overrides it. Hosted native TLS remains amd64-only under the [hosted qualification rules](hosted-sandbox.md#native-postgresql-gate). The scan snapshots below describe earlier builds.
+
 ### Remaining stable-distribution findings
 
 The first distroless candidate's unfiltered scan reports **0 critical, 2 high, 39 medium, 13 low and 7 unknown package instances**. Both highs identify the original legacy decoder versions/CVE-2026-62374; their source backport and caller/security qualification are documented separately. The Debian OS findings remain visible, with no fixed version reported by that scan. These counts are a dated candidate baseline; final source/image/report hashes and results remain in PR evidence.
