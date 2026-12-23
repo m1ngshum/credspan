@@ -4,6 +4,7 @@ import { test } from 'node:test';
 import { mkdtemp, mkdir, readFile, writeFile, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { readRuntimeProfile } from '../../packages/mcp/src/runtime-pins.ts';
 import { buildPeer, peerInputs, peerCacheKey } from './build-peer.mjs';
 
 test('peer key qualifies exact source, patch, build scripts, JDK, Gradle, base and architecture', async () => {
@@ -26,7 +27,7 @@ test('hosted wallet label uses the verified origin patch and MCP pins match the 
   assert.ok(dockerfile.includes(`ARG WALLET_ORIGIN_PATCH_SHA256=${digest}\n`));
   assert.ok(dockerfile.includes('RUN --mount=type=bind,from=source,source=/access.patch,target=/access.patch test "$(sha256sum /access.patch)" = "$WALLET_ORIGIN_PATCH_SHA256  /access.patch"'));
   assert.ok(dockerfile.includes('LABEL credspan.access.patch.sha256="$WALLET_ORIGIN_PATCH_SHA256"'));
-  const profile = JSON.parse(await readFile(new URL('../../packages/mcp/runtime.json', import.meta.url)));
+  const profile = await readRuntimeProfile(new URL('../../packages/mcp/runtime.json', import.meta.url));
   const inputs = await peerInputs();
   assert.ok(profile.peerPatch === inputs.patchHash && profile.peerDependencyPatch === inputs.dependencyPatchHash);
 });
