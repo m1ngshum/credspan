@@ -33,18 +33,15 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26.13.1
+          package-manager-cache: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         id: checkout
         with:
           persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version-file: .node-version
-          package-manager-cache: false
-      - name: Audit workspace dependencies
-        run: npx --yes pnpm@12.18.0 audit --audit-level high >/dev/null 2>&1
       - name: Scan checkout for secrets
-        if: "!cancelled() && steps.checkout.outcome == 'success'"
         run: |
           cd "$RUNNER_TEMP"
           curl -fsSL https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz -o gitleaks.tar.gz
@@ -53,6 +50,17 @@ jobs:
           test ! -e "$GITHUB_WORKSPACE/.gitleaks.toml"
           test ! -e "$GITHUB_WORKSPACE/.gitleaksignore"
           ./gitleaks dir --redact=100 --ignore-gitleaks-allow "$GITHUB_WORKSPACE" >/dev/null 2>&1
+      - name: Audit workspace dependencies
+        if: "!cancelled() && steps.checkout.outcome == 'success'"
+        run: |
+          lock="$GITHUB_WORKSPACE/pnpm-lock.yaml"
+          test ! -L "$lock"
+          test -f "$lock"
+          test -s "$lock"
+          cd "$(mktemp -d "$RUNNER_TEMP/audit.XXXXXXXX")"
+          cp "$lock" pnpm-lock.yaml
+          env -i HOME="$PWD" PATH="$PATH" npx --yes --ignore-scripts --registry=https://registry.npmjs.org/ \
+            pnpm@12.18.0 audit --registry=https://registry.npmjs.org/ --audit-level high >/dev/null 2>&1
   codeql:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -63,6 +71,10 @@ jobs:
     env:
       CODEQL_OVERLAY_DATABASE_MODE: none
     steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26.13.1
+          package-manager-cache: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -79,9 +91,9 @@ jobs:
           upload: never
           upload-database: false
       - name: Require clean CodeQL results
-        run: |
-          jq -es 'length > 0 and all(.[]; (.runs | type == "array" and length > 0) and all(.runs[]; .results == []))' \
-            "$RUNNER_TEMP"/codeql-results/*.sarif >/dev/null 2>&1
+        env:
+          CODEQL_LANGUAGE: ${{ matrix.language }}
+        run: node scripts/ci-plan.mjs codeql
   native:
     needs: changes
     if: needs.changes.outputs.docs == 'false'

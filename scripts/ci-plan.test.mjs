@@ -60,10 +60,50 @@ test('source scans stay read-only and image findings block before cache save', (
   assert.equal(text.match(/uses: actions\/checkout@/g).length, text.match(/persist-credentials: false/g).length);
   assert.match(text, /language: \[javascript-typescript, actions\]/);
   assert.match(text, /upload: never\n          upload-database: false/);
-  assert.match(text, /\.results == \[\]/);
+  assert.match(text, /CODEQL_LANGUAGE: \$\{\{ matrix.language \}\}\n        run: node scripts\/ci-plan.mjs codeql/);
   assert.match(text, /gitleaks dir --redact=100 --ignore-gitleaks-allow .* >\/dev\/null 2>&1/);
-  assert.match(text, /pnpm@12\.18\.0 audit --audit-level high >\/dev\/null 2>&1/);
   assert.match(text, /test:operations[\s\S]*?node ops\/tools\.mjs trivy[\s\S]*?image --image-src docker --scanners vuln --severity HIGH,CRITICAL --exit-code 1[\s\S]*?credspan-api:local >\/dev\/null 2>&1[\s\S]*?actions\/cache\/save@/);
+});
+
+test('audit runs even after Gitleaks findings, with only a regular lockfile and fixed registry', () => {
+  const security = readFileSync(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8').split('\n  security:\n')[1].split('\n  codeql:\n')[0];
+  assert.match(security, /gitleaks dir[\s\S]*?Audit workspace dependencies\n        if: "!cancelled\(\) && steps.checkout.outcome == 'success'"/);
+  assert.doesNotMatch(security, /node-version-file|pnpm-workspace|package\.json|\.npmrc|--ignore-registry-errors|--prod/);
+  assert.match(security, /test ! -L "\$lock"\s+test -f "\$lock"\s+test -s "\$lock"/);
+  assert.match(security, /cd "\$\(mktemp -d .*\)"\n          cp "\$lock" pnpm-lock\.yaml/);
+  assert.match(security, /env -i HOME="\$PWD" PATH="\$PATH" npx --yes --ignore-scripts --registry=https:\/\/registry\.npmjs\.org\//);
+  assert.match(security, /pnpm@12\.18\.0 audit --registry=https:\/\/registry\.npmjs\.org\/ --audit-level high >\/dev\/null 2>&1/);
+});
+
+test('CodeQL requires one clean SARIF document for the current matrix language', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'credspan-codeql-'));
+  const dir = join(root, 'codeql-results');
+  const file = join(dir, 'javascript.sarif');
+  const check = (language = 'javascript-typescript') => execFileSync(process.execPath, ['scripts/ci-plan.mjs', 'codeql'], {
+    env: { RUNNER_TEMP: root, CODEQL_LANGUAGE: language }, stdio: 'ignore',
+  });
+  const clean = { tool: { driver: { name: 'CodeQL' } }, results: [] };
+  const report = (...runs) => JSON.stringify({ version: '2.1.0', runs });
+  try {
+    await mkdir(dir);
+    assert.throws(() => check());
+    for (const input of ['', 'invalid', '{}', JSON.stringify({ runs: [clean] }), report(), report({ results: [] }),
+      report(clean) + report(clean), report(clean).replace('2.1.0', '2.0.0'), report(clean).replace('CodeQL', 'Other'),
+      report({ tool: clean.tool }), report(clean, { ...clean, results: [{}] }), report({ ...clean, results: null }),
+      ...[null, {}, [{}], [{ executionSuccessful: 'true' }], [{ executionSuccessful: true }, { executionSuccessful: false }]]
+        .map(invocations => report({ ...clean, invocations }))]) {
+      await writeFile(file, input);
+      assert.throws(() => check());
+    }
+    await writeFile(file, report(clean, { ...clean, invocations: [{ executionSuccessful: true }] }));
+    check();
+    assert.throws(() => check('actions'));
+    await writeFile(join(dir, 'other.sarif'), '');
+    assert.throws(() => check());
+    await rm(join(dir, 'other.sarif'));
+    await rename(file, join(dir, 'actions.sarif'));
+    check('actions');
+  } finally { await rm(root, { recursive: true, force: true }); }
 });
 
 test('weekly updates cover the workspace, workflows and coordinated Docker pins', async () => {
