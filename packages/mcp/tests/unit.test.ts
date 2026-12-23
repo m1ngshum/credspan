@@ -175,10 +175,21 @@ test('runtime revision CLI accepts either spelling alone and fails closed before
     }
     for (const input of ['', '{', 'null', '[]', JSON.stringify(common), JSON.stringify({ ...pins, revision: apiSource }),
       JSON.stringify({ ...pins, revision: '0'.repeat(40) }), JSON.stringify({ ...common, revision: '0'.repeat(40) }),
-      JSON.stringify({ ...pins, unknown: true }), JSON.stringify(pins).replace('{', '{"apiSource":"wrong",')]) {
+      JSON.stringify({ ...pins, unknown: true })]) {
       await writeFile(file, input);
       reject();
     }
+    const duplicate = `{
+      "apiSource": "wrong",
+      "apiSource": "${apiSource}",
+      "repository": "${common.repository}",
+      "peerPatch": "${common.peerPatch}",
+      "peerDependencyPatch": "${common.peerDependencyPatch}"
+    }`;
+    assert.deepEqual(JSON.parse(duplicate), pins);
+    await writeFile(file, duplicate);
+    await assert.rejects(readRuntimeProfile(file), /Ambiguous MCP runtime pins/);
+    reject();
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
 
