@@ -31,6 +31,8 @@ The runner uses the qualified [operations primitives](operations.md) with a fres
 
 All four images must already be cached. The explicit operator/CI preparation command `node ops/cache-sandbox-images.mjs` pulls only the digest-pinned PostgreSQL/Caddy references from `ops/images.json`, through the local Docker boundary. MCP does not build, install or pull implicitly. `credspan-api:local` is resolved to its immutable image ID and must match the clean API source SHA and canonical repository URL in `packages/mcp/runtime.json`, and the native host architecture. The peer must carry both reviewed patch labels and the exact OS package label derived from the local build pins in `ops/images.json`. Rebuild a stale peer with `node vendor/waltid/build-peer.mjs`. Image labels are a trusted-local-operator precondition, not cryptographic release authority. Do not substitute an old private-history image or interpret a source label as proof of qualification.
 
+`runtime.json` requires exactly four fields. Keep `apiSource` as the full commit string for direct readers, `repository` as the canonical source URL and `peerPatch` and `peerDependencyPatch` as full SHA-256 digests. Preflight rejects missing or malformed pins before inspecting images.
+
 Build the pinned clean API checkout separately, then build the [modified peer](../vendor/waltid/README.md). The following target must not already exist; the detached worktree leaves the current branch unchanged:
 
 ```sh

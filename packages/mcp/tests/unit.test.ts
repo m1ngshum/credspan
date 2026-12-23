@@ -10,6 +10,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { Client } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { command, minimalEnvironment, OperationError } from '../src/process.js';
+import { runtimeProfile } from '../src/profile.js';
 async function wait(check: () => Promise<boolean>) { for (let i = 0; i < 100; i++) { if (await check()) return; await delay(20); } throw Error('Test event timeout'); }
 
 async function processSnapshot(pid: number) {
@@ -132,6 +133,20 @@ test('diagnostics cancellation and EOF retire an actual controlled descendant; h
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
 
+test('runtime pins remain readable by the original checkout command and reject incomplete profiles', async () => {
+  const text = await readFile(new URL('../../runtime.json', import.meta.url), 'utf8');
+  const pins = runtimeProfile.parse(JSON.parse(text));
+  const workflow = await readFile(new URL('../../../../.github/workflows/ci.yml', import.meta.url), 'utf8');
+  const revision = workflow.match(/ref: ([a-f0-9]{40}) .*\n\s+path: runtime\n/)?.[1];
+  assert.ok(revision && JSON.parse(text).apiSource === revision && pins.apiSource === revision);
+  for (const key of Object.keys(pins)) {
+    for (const value of [undefined, null, '', 'invalid']) {
+      assert.equal(runtimeProfile.safeParse({ ...pins, [key]: value }).success, false);
+    }
+  }
+  assert.equal(runtimeProfile.safeParse({ ...pins, revision: '0'.repeat(40) }).success, false);
+});
+
 test('clean service-image cache fails immediately without implicit pulls; explicit preparation uses only pinned refs', { timeout: 15000 }, async () => {
   const directory = await mkdtemp(join(tmpdir(), 'credspan-mcp-image-cache-'));
   const source = fileURLToPath(new URL('../../../../', import.meta.url));
@@ -175,6 +190,9 @@ console.log(JSON.stringify({Id:'sha256:'+'a'.repeat(64),Architecture:apiLabel.ar
     for (const mismatch of [
       { 'credspan.os.packages': undefined },
       { 'credspan.os.packages': peerLabels['credspan.os.packages'].replace(/\blibc6=\S+/, 'libc6=2.43-2ubuntu2.7') },
+      { 'credspan.probe.patch.sha256': undefined },
+      { 'credspan.probe.patch.sha256': '0'.repeat(64) },
+      { 'credspan.dependencies.patch.sha256': undefined },
       { 'credspan.dependencies.patch.sha256': '' },
       { 'credspan.dependencies.patch.sha256': 'outdated-dependency-patch' },
     ]) {
@@ -182,7 +200,7 @@ console.log(JSON.stringify({Id:'sha256:'+'a'.repeat(64),Architecture:apiLabel.ar
       await assert.rejects(command(process.execPath, ['--input-type=module', '-e', check], { env }));
     }
     await writeFile(peerLabel, JSON.stringify(peerLabels));
-    for (const mismatch of [{ apiSource: '0'.repeat(40) }, { repository: 'https://example.invalid/wrong-source' }, { architecture: architecture === 'arm64' ? 'amd64' : 'arm64' }]) {
+    for (const mismatch of [{ apiSource: undefined }, { repository: undefined }, { apiSource: '0'.repeat(40) }, { repository: 'https://example.invalid/wrong-source' }, { architecture: architecture === 'arm64' ? 'amd64' : 'arm64' }]) {
       await writeFile(apiLabel, JSON.stringify({ ...profile, architecture, ...mismatch }));
       const before = (await readFile(calls, 'utf8')).trim().split('\n').length;
       await assert.rejects(command(process.execPath, ['--input-type=module', '-e', check], { env }));
