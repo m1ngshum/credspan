@@ -36,6 +36,10 @@ The [November 25 distroless snapshot](https://github.com/GoogleContainerTools/di
 
 Verify the signed index and both platform manifests, then run the built API image on each architecture. Check the exact Node version, module ABI, default nonroot identity, native storage, readiness and TLS rejection controls. The local deployment test checks the default image user separately because Compose overrides it. Hosted native TLS remains amd64-only under the [hosted qualification rules](hosted-sandbox.md#native-postgresql-gate). The scan snapshots below describe earlier builds.
 
+### Node 26.15.1 qualification (2026-12-24)
+
+[Node 26.15.1 LTS](https://nodejs.org/en/blog/release/v26.15.1) follows the [26.15.0 security release](https://nodejs.org/en/blog/release/v26.15.0) and retains module ABI 147. Keep the [official Node](https://github.com/nodejs/docker-node) Trixie slim API builder, full Trixie wallet source stage, signed distroless API runtime and local and CI toolchains on that exact release. Check the index and both Linux platforms before changing any pin. The separately reviewed MCP sandbox API snapshot retains its own builder and runtime until independently requalified. The MCP host uses the current project toolchain.
+
 ### Remaining stable-distribution findings
 
 The first distroless candidate's unfiltered scan reports **0 critical, 2 high, 39 medium, 13 low and 7 unknown package instances**. Both highs identify the original legacy decoder versions/CVE-2026-62374; their source backport and caller/security qualification are documented separately. The Debian OS findings remain visible, with no fixed version reported by that scan. These counts are a dated candidate baseline; final source/image/report hashes and results remain in PR evidence.

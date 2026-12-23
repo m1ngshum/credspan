@@ -3,4 +3,4 @@
   publish = "apps/site/dist"
 
 [build.environment]
-  NODE_VERSION = "26.13.1"
+  NODE_VERSION = "26.15.1"

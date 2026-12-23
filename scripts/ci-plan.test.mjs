@@ -113,12 +113,17 @@ test('weekly updates cover the workspace, workflows and coordinated Docker pins'
   for (const entry of updates) assert.match(entry, /interval: weekly/);
   assert.match(updates[2], /directories: \["\/", "\/ops\/hosted"\]/);
   const from = path => [...read(path).matchAll(/^FROM (?:--platform=\S+ )?(\S+)/gm)].map(match => match[1]);
+  const version = read('.node-version').trim();
+  const setupPins = [...read('.github/workflows/ci.yml').matchAll(/^ +node-version: (.+)$/gm)].map(match => match[1]);
+  assert.deepEqual(setupPins, [version, version]);
+  assert.ok(read('netlify.toml').includes(`NODE_VERSION = "${version}"`));
   const { node, runtime } = JSON.parse(read('ops/images.json'));
+  assert.equal(node.split('-')[0], 'node:' + version);
   for (const path of ['Dockerfile', 'ops/hosted/Dockerfile']) assert.deepEqual(from(path), [node, runtime]);
   const { jdk, base } = await peerInputs();
   const [source, ...wallet] = from('ops/hosted/Wallet.Dockerfile');
   assert.match(source, /^node:[\d.]+-trixie@sha256:[a-f0-9]{64}$/);
-  assert.equal(source.split('-')[0], 'node:' + read('.node-version').trim());
+  assert.equal(source.split('-')[0], 'node:' + version);
   assert.deepEqual(wallet, [jdk, base]);
 });
 

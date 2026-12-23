@@ -1,4 +1,4 @@
-FROM node:26.13.1-trixie@sha256:e18c3ccdf7d71619990b0e85639f506e2028a95410999cab24cc373cbd10e0ac AS source
+FROM node:26.15.1-trixie@sha256:92161bd46fb90ae229ff170d73c37f231bb152f52d2264b72b8ac5d00c760f21 AS source
 WORKDIR /source
 # The exact public revision and three patches are integrity checked.
 RUN git clone --depth 1 --branch v1.2.1 https://github.com/walt-id/waltid-identity.git . && test "$(git rev-parse HEAD)" = cf3c836cc78a9e64b2fd87933527327972e014da

@@ -49,7 +49,7 @@ pnpm example
 Check for these successful doctor lines. Docker reports your installed server version in place of `<server version>`.
 
 ```text
-Node: v26.13.1
+Node: v26.15.1
 Docker: <server version>
 Modified wallet peer: reviewed patch and OS package labels present
 Local API: management contract reachable
