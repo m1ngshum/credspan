@@ -39,7 +39,7 @@ test('release stays manual, owner-approved and limited to source attestations', 
   checkReleaseWorkflow(text);
   for (const [before, after] of [
     ['workflow_dispatch:', 'push:\n  workflow_dispatch:'], ['default: false', 'default: true'],
-    ['m1ngshum/credspan', 'other/credspan'], ["'public'", "'private'"], ['refs/heads/main', 'refs/heads/other'],
+    ['m1ngshum/credspan', 'fork/repo'], ["'public'", "'private'"], ['refs/heads/main', 'refs/heads/other'],
     ['github.ref_protected', 'true'], ['github.actor == github.repository_owner', 'true'],
     ['needs: qualify', 'needs: []'], ['&& inputs.attest', ''], ['if: inputs.attest', 'if: false'],
     ['contents: read', 'contents: write'], ['actions: read', 'actions: read\n      id-token: write'],
