@@ -20,6 +20,7 @@ export function classify({ event, base, head }, git = args => execFileSync('git'
 
 export function checkResults(needs) {
   assert.equal(needs.changes?.result, 'success', 'Classification/fast checks must succeed');
+  for (const job of ['security', 'codeql']) assert.equal(needs[job]?.result, 'success', `Unexpected ${job} result`);
   const docs = needs.changes.outputs?.docs;
   assert.ok(docs === 'true' || docs === 'false', 'Missing or invalid classification');
   for (const job of ['native', 'integration', 'mcp']) assert.equal(needs[job]?.result, docs === 'true' ? 'skipped' : 'success', `Unexpected ${job} result`);
