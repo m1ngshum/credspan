@@ -31,13 +31,15 @@ const vpPolicies = [
 ];
 
 type Session = { sessionId: string; fullAuthorizationRequestUrl: string };
+type VcPolicyResult = { policy: { policy: string }; success: boolean; error?: string };
 type Info = {
   status: string;
   attempted: boolean;
   presentationId: string;
+  policies?: { vc_policies?: Array<{ policy: string }> };
   policy_results?: {
     overallSuccess: boolean;
-    vc_policies: Array<{ policy: { policy: string }; success: boolean; error?: string }>;
+    vc_policies: VcPolicyResult[];
     vp_policies?: Record<string, Record<string, { success: boolean }>>;
   };
   presented_credentials?: { membership?: Array<{ credentialData?: Record<string, unknown> }> };
@@ -95,13 +97,16 @@ function checkResult(info: Info, vcNames: string[], revoked: boolean, version: s
   assert.ok(info.status === (statusFails ? 'FAILED' : 'SUCCESSFUL'), 'verifier session outcome');
   assert.equal(info.attempted === true, true, 'attempt recorded in session info');
   assert.ok(typeof info.presentationId === 'string' && info.presentationId.length > 0, 'presentation attempt ID recorded');
+  const effective = info.policies?.vc_policies;
+  assert.equal(effective?.length, vcNames.length, 'effective VC policy count');
   const results = info.policy_results;
   assert.equal(results?.overallSuccess, !statusFails, 'overall policy outcome');
   assert.ok(results);
-  assert.equal(results.vc_policies.length, vcNames.length, 'VC policy count');
+  assert.equal(results.vc_policies.length, vcNames.length, 'executed VC policy count');
   for (const name of vcNames) {
-    const matches: typeof results.vc_policies = results.vc_policies.filter(result => result.policy.policy === name);
-    assert.equal(matches.length, 1, `VC policy ${name} must occur once`);
+    assert.equal(effective?.filter(policy => policy.policy === name).length, 1, `effective VC policy ${name} must occur once`);
+    const matches: VcPolicyResult[] = results.vc_policies.filter(result => result.policy.policy === name);
+    assert.equal(matches.length, 1, `executed VC policy ${name} must occur once`);
     const failed = statusFails && name === 'credential-status';
     assert.ok(matches[0].success === !failed, `VC policy ${name}`);
     if (failed) {
@@ -150,7 +155,7 @@ for (const [version, walletDigest, verifierDigest] of pairs) {
         '-keyout', join(directory, 'tls.key'), '-out', join(trust, 'tls.crt'),
       ], { timeout: 15_000 }).catch(() => { throw Error('OpenSSL fixture certificate generation failed'); });
 
-      await docker('run', '--rm', '--name', `${label}-keytool`, '--network', 'none',
+      await docker('run', '--rm', '--log-driver', 'none', '--name', `${label}-keytool`, '--network', 'none',
         '--mount', `type=bind,source=${trust},target=/trust`, '--entrypoint', 'keytool', verifier,
         '-importcert', '-noprompt', '-alias', 'fixture', '-file', '/trust/tls.crt',
         '-keystore', '/trust/fixture.jks', '-storetype', 'JKS', '-storepass', 'changeit');
@@ -167,7 +172,7 @@ for (const [version, walletDigest, verifierDigest] of pairs) {
 
       await docker('network', 'create', network);
       await docker('volume', 'create', volume);
-      await docker('run', '-d', '--name', `${label}-pg`, '--network', network, '-p', '127.0.0.1::5432',
+      await docker('run', '-d', '--log-driver', 'none', '--name', `${label}-pg`, '--network', network, '-p', '127.0.0.1::5432',
         '-e', `POSTGRES_PASSWORD=${password}`, '-e', 'POSTGRES_USER=credspan', pg);
       const port = async (service: string, internal: number) => {
         const mapping = await docker('port', `${label}-${service}`, `${internal}/tcp`);
@@ -181,10 +186,10 @@ for (const [version, walletDigest, verifierDigest] of pairs) {
         '--mount', `type=bind,source=${join(trust, 'fixture.jks')},target=/fixture.jks,readonly`,
         '-e', 'JAVA_TOOL_OPTIONS=-Djavax.net.ssl.trustStore=/fixture.jks -Djavax.net.ssl.trustStoreType=JKS -Djavax.net.ssl.trustStorePassword=changeit',
       ];
-      await docker('run', '-d', '--name', `${label}-wallet`, '--network', network, '-p', '127.0.0.1::7006',
+      await docker('run', '-d', '--log-driver', 'none', '--name', `${label}-wallet`, '--network', network, '-p', '127.0.0.1::7006',
         '--mount', `type=bind,source=${walletConfig},target=/waltid-wallet-api2/config,readonly`,
         '--mount', `type=volume,source=${volume},target=/waltid-wallet-api2/data`, ...javaTrust, wallet);
-      await docker('run', '-d', '--name', `${label}-verifier`, '--network', network, '--network-alias', 'verifier.internal',
+      await docker('run', '-d', '--log-driver', 'none', '--name', `${label}-verifier`, '--network', network, '--network-alias', 'verifier.internal',
         '-p', '127.0.0.1::7004', '--mount', `type=bind,source=${verifierConfig},target=/waltid-verifier-api2/config,readonly`,
         ...javaTrust, verifier);
       const walletOrigin = `http://127.0.0.1:${await port('wallet', 7006)}`;
@@ -214,7 +219,18 @@ for (const [version, walletDigest, verifierDigest] of pairs) {
       await provision(config).catch(() => { throw Error('Synthetic issuer provisioning failed'); });
       application = await createApplication(config).catch(() => { throw Error('Synthetic issuer startup failed'); });
       const app = application.app.getHttpAdapter().getInstance();
-      tls.on('request', (req, res) => app(req, res));
+      let successfulListGets = 0;
+      tls.on('request', (req, res) => {
+        if (req.method === 'GET' && req.url?.startsWith('/status-lists/')) {
+          res.once('finish', () => {
+            if (res.statusCode === 200 && res.getHeader('cache-control') === 'no-store') {
+              // Each serial operation expects zero or one successful fetch.
+              successfulListGets = Math.min(successfulListGets + 1, 2);
+            }
+          });
+        }
+        app(req, res);
+      });
       await application.app.listen(apiPort, '127.0.0.1');
 
       const apiOrigin = `http://127.0.0.1:${apiPort}`;
@@ -240,8 +256,13 @@ for (const [version, walletDigest, verifierDigest] of pairs) {
         { name: 'omitted', names: version === '1.3.1' ? ['signature'] : ['signature', 'credential-status'] },
         { name: 'explicit', names: explicit.map(policy => policy.policy) },
       ];
-      const info = (session: Session) => json<Info>('session info', verifierOrigin,
-        `/verification-session/${encodeURIComponent(session.sessionId)}/info`, 200);
+      const info = async (session: Session) => {
+        successfulListGets = 0;
+        const result = await json<Info>('session info', verifierOrigin,
+          `/verification-session/${encodeURIComponent(session.sessionId)}/info`, 200);
+        assert.equal(successfulListGets, 0, 'session info must not complete a successful status-list GET');
+        return result;
+      };
       const present = (session: Session) => json<{ transmission_success: boolean; verifier_response?: { code?: string; id?: string } }>(
         'wallet presentation', walletOrigin, walletPath + '/credentials/present', 200,
         JSON.stringify({ requestUrl: session.fullAuthorizationRequestUrl }));
@@ -266,10 +287,14 @@ for (const [version, walletDigest, verifierDigest] of pairs) {
         });
         assert.equal(Object.hasOwn(JSON.parse(body).core_flow.policies, 'vc_policies'), policyCase.name === 'explicit');
         const session = await json<Session>('verification session creation', verifierOrigin, '/verification-session/create', 200, body);
+        successfulListGets = 0;
         const presentation = await present(session);
+        const listGets = successfulListGets;
         const result = await info(session);
         const statusFails = checkResult(result, policyCase.names, revoked, version);
         assert.ok(presentation.transmission_success === !statusFails, 'wallet transmission outcome');
+        assert.equal(listGets, policyCase.names.includes('credential-status') ? 1 : 0,
+          'presentation must complete exactly the expected HTTP 200 no-store status-list GETs');
         t.diagnostic(`${policyCase.name}, ${revoked ? 'revoked' : 'active'}: ${policyCase.names.map(name =>
           `${name}=${statusFails && name === 'credential-status' ? 'fail' : 'pass'}`).join(', ')}`);
         return { session, presentationId: result.presentationId };
@@ -305,10 +330,12 @@ for (const [version, walletDigest, verifierDigest] of pairs) {
           await application?.close();
         } finally {
           const removed = await Promise.allSettled(
-            ['wallet', 'verifier', 'pg', 'keytool'].map(service => docker('rm', '-f', '-v', `${label}-${service}`)),
-          );
-          const cleanup = await Promise.allSettled([docker('volume', 'rm', volume), docker('network', 'rm', network),
-            rm(directory, { recursive: true, force: true })]);
+            ['wallet', 'verifier', 'pg', 'keytool'].map(service => docker('rm', '-f', '-v', `${label}-${service}`)));
+          const cleanup = await Promise.allSettled([
+            docker('volume', 'rm', volume),
+            docker('network', 'rm', network),
+            rm(directory, { recursive: true, force: true }),
+          ]);
           assert.ok([...removed, ...cleanup].every(result => result.status === 'fulfilled'), 'fixture cleanup failed');
         }
       }

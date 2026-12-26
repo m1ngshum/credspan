@@ -43,6 +43,8 @@ Each matched wallet and verifier pair receives one newly issued synthetic Credsp
 
 Both policy configurations accepted the active credential on all three pairs and disclosed `memberId` without `name`. All six VP checks passed before and after revocation. Where verification failed, only the status policy failed. The 1.3.2 and 1.3.3 verifier responses reported a generic status-policy failure and did not expose a numeric status value. Rereading the original successful sessions after revocation preserved their success and attempt identity, and replay returned a conflict.
 
+The test checks the effective `policies.vc_policies` and the executed `policy_results.vc_policies` independently on the verifier's session info endpoint. Every status-enabled presentation completed one HTTPS status-list GET with HTTP 200 and `Cache-Control: no-store`, including after revocation. The signature-only sessions and session info reads completed zero such fetches. The listener keeps only a bounded count of qualifying responses. The status-policy result and the successful fetch are separate assertions, since a failed fetch can also produce a generic policy error.
+
 The test uses these Docker Hub image indexes and the same pinned PostgreSQL 18.6 image as the full 1.3.1 suite. The upstream release tags and Docker Hub tag-to-index mappings were checked on 2026-12-27.
 
 | Upstream release and source revision | `waltid/wallet-api2` digest | `waltid/verifier-api2` digest |
