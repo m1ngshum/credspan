@@ -56,10 +56,27 @@ async function docker(...args: string[]) {
   }
 }
 
-async function waitFor(service: string, ready: () => Promise<boolean>) {
+function caseDeadline(milliseconds: number, now = () => performance.now()) {
+  const expires = now() + milliseconds;
+  function check() {
+    if (now() >= expires) throw Error('walt.id matrix case deadline exceeded');
+  }
+  return {
+    check,
+    run<T>(start: () => T): T {
+      check();
+      return start();
+    },
+  };
+}
+
+async function waitFor(service: string, ready: () => Promise<boolean>, checkDeadline: () => void) {
   const deadline = Date.now() + 45_000;
   do {
-    if (await ready().catch(() => false)) return;
+    checkDeadline();
+    const available = await ready().catch(() => false);
+    checkDeadline();
+    if (available) return;
     await delay(250);
   } while (Date.now() < deadline);
   throw Error(`${service} readiness timed out`);
@@ -128,12 +145,59 @@ function checkResult(info: Info, vcNames: string[], revoked: boolean, version: s
   return statusFails;
 }
 
+test('walt.id case deadline retires delayed setup before the next case', async t => {
+  function gate() {
+    let resolve!: () => void;
+    const promise = new Promise<void>(open => { resolve = open; });
+    return { promise, resolve };
+  }
+  let now = 0;
+  const events: string[] = [];
+  const networkStarted = gate();
+  const networkReady = gate();
+  const cleanupStarted = gate();
+  const cleanupReady = gate();
+  const first = t.test('expired case', async () => {
+    const deadline = caseDeadline(1, () => now);
+    await assert.rejects(async () => {
+      try {
+        await deadline.run(() => {
+          events.push('network create');
+          networkStarted.resolve();
+          return networkReady.promise;
+        });
+        deadline.run(() => events.push('late volume create'));
+      } finally {
+        events.push('cleanup started');
+        cleanupStarted.resolve();
+        await cleanupReady.promise;
+        events.push('cleanup finished');
+      }
+    }, { message: 'walt.id matrix case deadline exceeded' });
+  });
+  await networkStarted.promise;
+  const next = t.test('next case', () => {
+    assert.deepEqual(events, ['network create', 'cleanup started', 'cleanup finished']);
+  });
+  now = 1;
+  networkReady.resolve();
+  await cleanupStarted.promise;
+  cleanupReady.resolve();
+  await first;
+  await next;
+});
+
 for (const [version, walletDigest, verifierDigest] of pairs) {
-  test(`walt.id ${version} omitted and explicit VC policies`, { timeout: 720_000 }, async t => {
+  test(`walt.id ${version} omitted and explicit VC policies`, async t => {
+    // Keep this case pending until cleanup has retired it, even after expiry.
+    const deadline = caseDeadline(720_000);
+    const runDocker = (...args: string[]) => deadline.run(() => docker(...args));
+    const writeConfig = (path: string, body: string) => deadline.run(() => writeFile(path, body));
+    const requestJson = <T>(...args: Parameters<typeof json>) => deadline.run(() => json<T>(...args));
     const wallet = `waltid/wallet-api2@sha256:${walletDigest}`;
     const verifier = `waltid/verifier-api2@sha256:${verifierDigest}`;
     const label = `credspan-walt-matrix-${randomBytes(8).toString('hex')}`;
-    const directory = await mkdtemp(join(tmpdir(), 'credspan-walt-matrix-'));
+    const directory = await deadline.run(() => mkdtemp(join(tmpdir(), 'credspan-walt-matrix-')));
     const network = `${label}-net`;
     const volume = `${label}-data`;
     const password = randomBytes(24).toString('hex');
@@ -143,65 +207,68 @@ for (const [version, walletDigest, verifierDigest] of pairs) {
 
     try {
       for (const image of [pg, wallet, verifier]) {
-        if (!(await docker('image', 'inspect', '--format', '{{.Id}}', image))) await docker('pull', image);
+        if (!(await runDocker('image', 'inspect', '--format', '{{.Id}}', image))) await runDocker('pull', image);
       }
       const walletConfig = join(directory, 'wallet');
       const verifierConfig = join(directory, 'verifier');
       const trust = join(directory, 'public-trust');
-      for (const path of [walletConfig, verifierConfig, trust]) await mkdir(path, { mode: 0o755 });
-      await exec('openssl', [
+      for (const path of [walletConfig, verifierConfig, trust]) await deadline.run(() => mkdir(path, { mode: 0o755 }));
+      await deadline.run(() => exec('openssl', [
         'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
         '-subj', '/CN=host.docker.internal', '-addext', 'subjectAltName=DNS:host.docker.internal',
         '-keyout', join(directory, 'tls.key'), '-out', join(trust, 'tls.crt'),
-      ], { timeout: 15_000 }).catch(() => { throw Error('OpenSSL fixture certificate generation failed'); });
+      ], { timeout: 15_000 }).catch(() => { throw Error('OpenSSL fixture certificate generation failed'); }));
 
-      await docker('run', '--rm', '--log-driver', 'none', '--name', `${label}-keytool`, '--network', 'none',
+      await runDocker('run', '--rm', '--log-driver', 'none', '--name', `${label}-keytool`, '--network', 'none',
         '--mount', `type=bind,source=${trust},target=/trust`, '--entrypoint', 'keytool', verifier,
         '-importcert', '-noprompt', '-alias', 'fixture', '-file', '/trust/tls.crt',
         '-keystore', '/trust/fixture.jks', '-storetype', 'JKS', '-storepass', 'changeit');
 
-      await writeFile(join(walletConfig, '_features.conf'), 'enabledFeatures = [wallet2-persistence]\ndisabledFeatures = []\n');
-      await writeFile(join(walletConfig, 'web.conf'), 'webHost = "0.0.0.0"\nwebPort = 7006\n');
-      await writeFile(join(walletConfig, 'wallet2-persistence.conf'), 'jdbcUrl = "jdbc:sqlite:data/wallet2.db"\ndriverClassName = "org.sqlite.JDBC"\n');
-      await writeFile(join(walletConfig, 'wallet-service.conf'), 'publicBaseUrl = "http://localhost:7006"\n');
-      await writeFile(join(walletConfig, 'network-fetch-guard.conf'), 'allowLoopback = false\nallowPrivateNetworks = false\ntrustedHostSuffixes = ["host.docker.internal", "verifier.internal"]\n');
-      await writeFile(join(verifierConfig, '_features.conf'), 'enabledFeatures = []\ndisabledFeatures = []\n');
-      await writeFile(join(verifierConfig, 'web.conf'), 'webHost = "0.0.0.0"\nwebPort = 7004\n');
-      await writeFile(join(verifierConfig, 'verifier-service.conf'), 'clientMetadata: { client_name: "Verifier2" }\nurlPrefix: "http://verifier.internal:7004/verification-session"\nurlHost: "openid4vp://authorize"\n');
-      await writeFile(join(verifierConfig, 'network-fetch-guard.conf'), 'allowLoopback = false\nallowPrivateNetworks = false\ntrustedHostSuffixes = ["host.docker.internal"]\n');
+      await writeConfig(join(walletConfig, '_features.conf'), 'enabledFeatures = [wallet2-persistence]\ndisabledFeatures = []\n');
+      await writeConfig(join(walletConfig, 'web.conf'), 'webHost = "0.0.0.0"\nwebPort = 7006\n');
+      await writeConfig(join(walletConfig, 'wallet2-persistence.conf'), 'jdbcUrl = "jdbc:sqlite:data/wallet2.db"\ndriverClassName = "org.sqlite.JDBC"\n');
+      await writeConfig(join(walletConfig, 'wallet-service.conf'), 'publicBaseUrl = "http://localhost:7006"\n');
+      await writeConfig(join(walletConfig, 'network-fetch-guard.conf'), 'allowLoopback = false\nallowPrivateNetworks = false\ntrustedHostSuffixes = ["host.docker.internal", "verifier.internal"]\n');
+      await writeConfig(join(verifierConfig, '_features.conf'), 'enabledFeatures = []\ndisabledFeatures = []\n');
+      await writeConfig(join(verifierConfig, 'web.conf'), 'webHost = "0.0.0.0"\nwebPort = 7004\n');
+      await writeConfig(join(verifierConfig, 'verifier-service.conf'), 'clientMetadata: { client_name: "Verifier2" }\nurlPrefix: "http://verifier.internal:7004/verification-session"\nurlHost: "openid4vp://authorize"\n');
+      await writeConfig(join(verifierConfig, 'network-fetch-guard.conf'), 'allowLoopback = false\nallowPrivateNetworks = false\ntrustedHostSuffixes = ["host.docker.internal"]\n');
 
-      await docker('network', 'create', network);
-      await docker('volume', 'create', volume);
-      await docker('run', '-d', '--log-driver', 'none', '--name', `${label}-pg`, '--network', network, '-p', '127.0.0.1::5432',
+      await runDocker('network', 'create', network);
+      await runDocker('volume', 'create', volume);
+      await runDocker('run', '-d', '--log-driver', 'none', '--name', `${label}-pg`, '--network', network, '-p', '127.0.0.1::5432',
         '-e', `POSTGRES_PASSWORD=${password}`, '-e', 'POSTGRES_USER=credspan', pg);
       const port = async (service: string, internal: number) => {
-        const mapping = await docker('port', `${label}-${service}`, `${internal}/tcp`);
+        const mapping = await runDocker('port', `${label}-${service}`, `${internal}/tcp`);
         assert.ok(/^127\.0\.0\.1:[0-9]+$/.test(mapping), `${service} must publish only on IPv4 loopback`);
         return mapping.split(':')[1];
       };
       const pgPort = await port('pg', 5432);
-      await waitFor('PostgreSQL', async () => (await docker('exec', `${label}-pg`, 'pg_isready', '-U', 'credspan')).includes('accepting connections'));
+      await waitFor('PostgreSQL', async () => (await docker('exec', `${label}-pg`, 'pg_isready', '-U', 'credspan')).includes('accepting connections'), deadline.check);
 
       const javaTrust = [
         '--mount', `type=bind,source=${join(trust, 'fixture.jks')},target=/fixture.jks,readonly`,
         '-e', 'JAVA_TOOL_OPTIONS=-Djavax.net.ssl.trustStore=/fixture.jks -Djavax.net.ssl.trustStoreType=JKS -Djavax.net.ssl.trustStorePassword=changeit',
       ];
-      await docker('run', '-d', '--log-driver', 'none', '--name', `${label}-wallet`, '--network', network, '-p', '127.0.0.1::7006',
+      await runDocker('run', '-d', '--log-driver', 'none', '--name', `${label}-wallet`, '--network', network, '-p', '127.0.0.1::7006',
         '--mount', `type=bind,source=${walletConfig},target=/waltid-wallet-api2/config,readonly`,
         '--mount', `type=volume,source=${volume},target=/waltid-wallet-api2/data`, ...javaTrust, wallet);
-      await docker('run', '-d', '--log-driver', 'none', '--name', `${label}-verifier`, '--network', network, '--network-alias', 'verifier.internal',
+      await runDocker('run', '-d', '--log-driver', 'none', '--name', `${label}-verifier`, '--network', network, '--network-alias', 'verifier.internal',
         '-p', '127.0.0.1::7004', '--mount', `type=bind,source=${verifierConfig},target=/waltid-verifier-api2/config,readonly`,
         ...javaTrust, verifier);
       const walletOrigin = `http://127.0.0.1:${await port('wallet', 7006)}`;
       const verifierOrigin = `http://127.0.0.1:${await port('verifier', 7004)}`;
       for (const [service, origin] of [['wallet', walletOrigin], ['verifier', verifierOrigin]]) {
-        await waitFor(service, async () => (await request(origin + '/livez', undefined, undefined, 1000)).ok);
+        await waitFor(service, async () => (await request(origin + '/livez', undefined, undefined, 1000)).ok, deadline.check);
       }
 
-      tls = createServer({ key: await readFile(join(directory, 'tls.key')), cert: await readFile(join(trust, 'tls.crt')) });
-      const tlsPort = await listen(tls);
+      const key = await deadline.run(() => readFile(join(directory, 'tls.key')));
+      const cert = await deadline.run(() => readFile(join(trust, 'tls.crt')));
+      const tlsServer = deadline.run(() => createServer({ key, cert }));
+      tls = tlsServer;
+      const tlsPort = await deadline.run(() => listen(tlsServer));
       const reservation = createTcpServer();
-      const apiPort = await listen(reservation);
+      const apiPort = await deadline.run(() => listen(reservation));
       await close(reservation);
       const config = readConfig({
         CONTROL_DIRECTORY: directory,
@@ -216,11 +283,13 @@ for (const [version, walletDigest, verifierDigest] of pairs) {
         POSTGRES_USER: 'credspan',
         POSTGRES_PASSWORD: password,
       });
-      await provision(config).catch(() => { throw Error('Synthetic issuer provisioning failed'); });
-      application = await createApplication(config).catch(() => { throw Error('Synthetic issuer startup failed'); });
-      const app = application.app.getHttpAdapter().getInstance();
+      await deadline.run(() => provision(config).catch(() => { throw Error('Synthetic issuer provisioning failed'); }));
+      const fixture = await deadline.run(() => createApplication(config).catch(() => { throw Error('Synthetic issuer startup failed'); }));
+      application = fixture;
+      deadline.check();
+      const app = fixture.app.getHttpAdapter().getInstance();
       let successfulListGets = 0;
-      tls.on('request', (req, res) => {
+      tlsServer.on('request', (req, res) => {
         if (req.method === 'GET' && req.url?.startsWith('/status-lists/')) {
           res.once('finish', () => {
             if (res.statusCode === 200 && res.getHeader('cache-control') === 'no-store') {
@@ -231,17 +300,17 @@ for (const [version, walletDigest, verifierDigest] of pairs) {
         }
         app(req, res);
       });
-      await application.app.listen(apiPort, '127.0.0.1');
+      await deadline.run(() => fixture.app.listen(apiPort, '127.0.0.1'));
 
       const apiOrigin = `http://127.0.0.1:${apiPort}`;
       const management = { authorization: `Bearer ${apiKey}` };
-      const { walletId } = await json<{ walletId: string }>('wallet creation', walletOrigin, '/wallet', 201, '{}');
+      const { walletId } = await requestJson<{ walletId: string }>('wallet creation', walletOrigin, '/wallet', 201, '{}');
       const walletPath = `/wallet/${encodeURIComponent(walletId)}`;
-      const { keyId } = await json<{ keyId: string }>('holder key generation', walletOrigin, walletPath + '/keys/generate', 201,
+      const { keyId } = await requestJson<{ keyId: string }>('holder key generation', walletOrigin, walletPath + '/keys/generate', 201,
         JSON.stringify({ backend: 'jwk', keyType: 'secp256r1' }));
-      const issued = await json<{ credentialId: string; offer: string }>('issuance session', apiOrigin, '/api/issuance-sessions', 201,
+      const issued = await requestJson<{ credentialId: string; offer: string }>('issuance session', apiOrigin, '/api/issuance-sessions', 201,
         JSON.stringify({ memberId: 'matrix-member', name: 'Synthetic Matrix Member' }), management);
-      const received = await json<{ credentialIds: string[] }>('credential receipt', walletOrigin, walletPath + '/credentials/receive', 200,
+      const received = await requestJson<{ credentialIds: string[] }>('credential receipt', walletOrigin, walletPath + '/credentials/receive', 200,
         JSON.stringify({ offerUrl: issued.offer, keyId }));
       assert.equal(received.credentialIds?.length, 1, 'one credential received');
 
@@ -258,12 +327,12 @@ for (const [version, walletDigest, verifierDigest] of pairs) {
       ];
       const info = async (session: Session) => {
         successfulListGets = 0;
-        const result = await json<Info>('session info', verifierOrigin,
+        const result = await requestJson<Info>('session info', verifierOrigin,
           `/verification-session/${encodeURIComponent(session.sessionId)}/info`, 200);
         assert.equal(successfulListGets, 0, 'session info must not complete a successful status-list GET');
         return result;
       };
-      const present = (session: Session) => json<{ transmission_success: boolean; verifier_response?: { code?: string; id?: string } }>(
+      const present = (session: Session) => requestJson<{ transmission_success: boolean; verifier_response?: { code?: string; id?: string } }>(
         'wallet presentation', walletOrigin, walletPath + '/credentials/present', 200,
         JSON.stringify({ requestUrl: session.fullAuthorizationRequestUrl }));
       const attempt = async (policyCase: typeof cases[number], revoked: boolean): Promise<{ session: Session; presentationId: string }> => {
@@ -286,7 +355,7 @@ for (const [version, walletDigest, verifierDigest] of pairs) {
           },
         });
         assert.equal(Object.hasOwn(JSON.parse(body).core_flow.policies, 'vc_policies'), policyCase.name === 'explicit');
-        const session = await json<Session>('verification session creation', verifierOrigin, '/verification-session/create', 200, body);
+        const session = await requestJson<Session>('verification session creation', verifierOrigin, '/verification-session/create', 200, body);
         successfulListGets = 0;
         const presentation = await present(session);
         const listGets = successfulListGets;
@@ -302,7 +371,7 @@ for (const [version, walletDigest, verifierDigest] of pairs) {
 
       const originals: Awaited<ReturnType<typeof attempt>>[] = [];
       for (const policyCase of cases) originals.push(await attempt(policyCase, false));
-      await json('revocation', apiOrigin, `/api/credentials/${encodeURIComponent(issued.credentialId)}/revoke`, 201, '{}', management);
+      await requestJson('revocation', apiOrigin, `/api/credentials/${encodeURIComponent(issued.credentialId)}/revoke`, 201, '{}', management);
       for (const [index, policyCase] of cases.entries()) {
         const { session, presentationId } = originals[index];
         const reread = async () => {
@@ -340,5 +409,6 @@ for (const [version, walletDigest, verifierDigest] of pairs) {
         }
       }
     }
+    deadline.check();
   });
 }
