@@ -8,6 +8,14 @@ import { tool } from './tools.mjs';
 import { offlineSigningConfig } from './signing.mjs';
 import { verifyManifest } from './manifest.mjs';
 export { verifyManifest } from './manifest.mjs';
+const run = (binary, args, env) => execFileSync(binary, args, { env, stdio: ['ignore', 'pipe', 'pipe'], timeout: 600000 });
+
+export function scanImage(binary, archive, scan, cache) {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('TRIVY_')));
+  run(binary, ['image', '--input', archive, '--scanners', 'vuln', '--format', 'json', '--output', scan,
+    '--cache-dir', cache, '--config', '', '--ignorefile', '', '--disable-telemetry', '--skip-version-check'], env);
+}
+
 export async function artifacts(directory, { interim = false } = {}) {
   const source = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
   const dirty = !!execFileSync('git', ['status', '--porcelain'], { encoding: 'utf8' }).trim();
@@ -18,9 +26,8 @@ export async function artifacts(directory, { interim = false } = {}) {
   directory = resolve(directory); await mkdir(directory, { mode: 0o700 });
   const archive = join(directory, 'image.tar'), sbom = join(directory, 'sbom.spdx.json'), scan = join(directory, 'vulnerabilities.json');
   docker(['image', 'save', '--output', archive, image], { timeout: 180000 }); await chmod(archive, 0o600);
-  const run = (binary, args) => execFileSync(binary, args, { stdio: ['ignore', 'pipe', 'pipe'], timeout: 600000 });
   run(await tool('syft'), ['docker-archive:' + archive, '-o', 'spdx-json=' + sbom]);
-  run(await tool('trivy'), ['image', '--input', archive, '--scanners', 'vuln', '--format', 'json', '--output', scan, '--cache-dir', join(directory, 'scanner-cache')]);
+  scanImage(await tool('trivy'), archive, scan, join(directory, 'scanner-cache'));
   const report = JSON.parse(await readFile(scan)), counts = {};
   for (const result of report.Results ?? []) for (const finding of result.Vulnerabilities ?? []) counts[finding.Severity] = (counts[finding.Severity] ?? 0) + 1;
   const digest = async path => createHash('sha256').update(await readFile(path)).digest('hex');

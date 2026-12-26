@@ -1,7 +1,7 @@
 import { test } from 'node:test';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import assert from 'node:assert/strict';
-import { mkdtemp, writeFile, readFile, rm, access, chmod, mkdir } from 'node:fs/promises';
+import { copyFile, mkdtemp, writeFile, readFile, rm, access, chmod, mkdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -10,6 +10,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { Client } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { command, minimalEnvironment, OperationError } from '../src/process.js';
+import { readRuntimeProfile } from '../src/runtime-pins.js';
 async function wait(check: () => Promise<boolean>) { for (let i = 0; i < 100; i++) { if (await check()) return; await delay(20); } throw Error('Test event timeout'); }
 
 async function processSnapshot(pid: number) {
@@ -132,11 +133,71 @@ test('diagnostics cancellation and EOF retire an actual controlled descendant; h
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
 
+const profileFile = new URL('../../runtime.json', import.meta.url);
+
+test('published runtime pins work with the preview.4 reader and match the independent CI checkout', async () => {
+  const pins = await readRuntimeProfile(profileFile);
+  const workflow = await readFile(new URL('../../../../.github/workflows/ci.yml', import.meta.url), 'utf8');
+  const revision = workflow.match(/ref: ([a-f0-9]{40}) .*\n\s+path: runtime\n/)?.[1];
+  // This literal lookup is the published preview.4 contract.
+  assert.ok(revision && JSON.parse(await readFile(profileFile, 'utf8')).apiSource === revision && pins.apiSource === revision);
+});
+
+test('runtime revision CLI accepts either spelling alone and fails closed before checkout', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'credspan-pins-'));
+  const cli = join(directory, 'src', 'runtime-pins.ts');
+  const file = join(directory, 'runtime.json');
+  const run = (...args: string[]) => spawnSync(process.execPath, [cli, ...args], { encoding: 'utf8', env: minimalEnvironment() });
+  const reject = (...args: string[]) => {
+    const result = run(...args);
+    assert.equal(result.status, 1);
+    assert.equal(result.stdout, '');
+    assert.equal(result.stderr.trim(), 'Invalid or missing MCP runtime pins');
+  };
+  try {
+    await mkdir(join(directory, 'src'));
+    await copyFile(new URL('../../src/runtime-pins.ts', import.meta.url), cli);
+    reject();
+    const pins = await readRuntimeProfile(profileFile);
+    const { apiSource, ...common } = pins;
+    for (const profile of [pins, { ...common, revision: apiSource }]) {
+      await writeFile(file, JSON.stringify(profile, null, 2));
+      const result = run();
+      assert.equal(result.status, 0);
+      assert.ok(result.stdout === `${apiSource}\n`);
+      reject('unexpected.json');
+      for (const key of Object.keys(profile)) {
+        for (const value of [undefined, null, '', 'invalid', '0'.repeat(key.startsWith('peer') ? 64 : 40)]) {
+          await writeFile(file, JSON.stringify({ ...profile, [key]: value }));
+          await assert.rejects(readRuntimeProfile(file));
+        }
+      }
+    }
+    for (const input of ['', '{', 'null', '[]', JSON.stringify(common), JSON.stringify({ ...pins, revision: apiSource }),
+      JSON.stringify({ ...pins, revision: '0'.repeat(40) }), JSON.stringify({ ...common, revision: '0'.repeat(40) }),
+      JSON.stringify({ ...pins, unknown: true })]) {
+      await writeFile(file, input);
+      reject();
+    }
+    const duplicate = `{
+      "apiSource": "wrong",
+      "apiSource": "${apiSource}",
+      "repository": "${common.repository}",
+      "peerPatch": "${common.peerPatch}",
+      "peerDependencyPatch": "${common.peerDependencyPatch}"
+    }`;
+    assert.deepEqual(JSON.parse(duplicate), pins);
+    await writeFile(file, duplicate);
+    await assert.rejects(readRuntimeProfile(file), /Ambiguous MCP runtime pins/);
+    reject();
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
 test('clean service-image cache fails immediately without implicit pulls; explicit preparation uses only pinned refs', { timeout: 15000 }, async () => {
   const directory = await mkdtemp(join(tmpdir(), 'credspan-mcp-image-cache-'));
   const source = fileURLToPath(new URL('../../../../', import.meta.url));
   const images = JSON.parse(await readFile(join(source, 'ops/images.json'), 'utf8'));
-  const profile = JSON.parse(await readFile(new URL('../../runtime.json', import.meta.url), 'utf8'));
+  const profile = await readRuntimeProfile(profileFile);
   const state = join(directory, 'state.json'), calls = join(directory, 'calls.jsonl'), peerLabel = join(directory, 'peer-label.json'), apiLabel = join(directory, 'api-label.json');
   const architecture = process.arch === 'x64' ? 'amd64' : process.arch;
   await writeFile(apiLabel, JSON.stringify({ ...profile, architecture }));
@@ -175,6 +236,9 @@ console.log(JSON.stringify({Id:'sha256:'+'a'.repeat(64),Architecture:apiLabel.ar
     for (const mismatch of [
       { 'credspan.os.packages': undefined },
       { 'credspan.os.packages': peerLabels['credspan.os.packages'].replace(/\blibc6=\S+/, 'libc6=2.43-2ubuntu2.7') },
+      { 'credspan.probe.patch.sha256': undefined },
+      { 'credspan.probe.patch.sha256': '0'.repeat(64) },
+      { 'credspan.dependencies.patch.sha256': undefined },
       { 'credspan.dependencies.patch.sha256': '' },
       { 'credspan.dependencies.patch.sha256': 'outdated-dependency-patch' },
     ]) {
@@ -182,7 +246,7 @@ console.log(JSON.stringify({Id:'sha256:'+'a'.repeat(64),Architecture:apiLabel.ar
       await assert.rejects(command(process.execPath, ['--input-type=module', '-e', check], { env }));
     }
     await writeFile(peerLabel, JSON.stringify(peerLabels));
-    for (const mismatch of [{ apiSource: '0'.repeat(40) }, { repository: 'https://example.invalid/wrong-source' }, { architecture: architecture === 'arm64' ? 'amd64' : 'arm64' }]) {
+    for (const mismatch of [{ apiSource: undefined }, { repository: undefined }, { apiSource: '0'.repeat(40) }, { repository: 'https://example.invalid/wrong-source' }, { architecture: architecture === 'arm64' ? 'amd64' : 'arm64' }]) {
       await writeFile(apiLabel, JSON.stringify({ ...profile, architecture, ...mismatch }));
       const before = (await readFile(calls, 'utf8')).trim().split('\n').length;
       await assert.rejects(command(process.execPath, ['--input-type=module', '-e', check], { env }));

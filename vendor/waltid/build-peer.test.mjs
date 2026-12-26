@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { test } from 'node:test';
 import { mkdtemp, mkdir, readFile, writeFile, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { readRuntimeProfile } from '../../packages/mcp/src/runtime-pins.ts';
 import { buildPeer, peerInputs, peerCacheKey } from './build-peer.mjs';
 
 test('peer key qualifies exact source, patch, build scripts, JDK, Gradle, base and architecture', async () => {
@@ -16,6 +18,18 @@ test('peer key qualifies exact source, patch, build scripts, JDK, Gradle, base a
   assert.notEqual(await peerCacheKey('x64', 'linux'), await peerCacheKey('arm64', 'linux'));
   assert.notEqual(await peerCacheKey('arm64', 'linux'), await peerCacheKey('arm64', 'darwin'));
   await assert.rejects(peerCacheKey('unknown', 'linux'));
+});
+
+test('hosted wallet label uses the verified origin patch and MCP pins match the local peer', async () => {
+  const dockerfile = await readFile(new URL('../../ops/hosted/Wallet.Dockerfile', import.meta.url), 'utf8');
+  const digest = createHash('sha256').update(await readFile(new URL('./access.patch', import.meta.url))).digest('hex');
+  assert.ok(dockerfile.includes(`echo '${digest}  /access.patch' | sha256sum -c -`));
+  assert.ok(dockerfile.includes(`ARG WALLET_ORIGIN_PATCH_SHA256=${digest}\n`));
+  assert.ok(dockerfile.includes('RUN --mount=type=bind,from=source,source=/access.patch,target=/access.patch test "$(sha256sum /access.patch)" = "$WALLET_ORIGIN_PATCH_SHA256  /access.patch"'));
+  assert.ok(dockerfile.includes('LABEL credspan.access.patch.sha256="$WALLET_ORIGIN_PATCH_SHA256"'));
+  const profile = await readRuntimeProfile(new URL('../../packages/mcp/runtime.json', import.meta.url));
+  const inputs = await peerInputs();
+  assert.ok(profile.peerPatch === inputs.patchHash && profile.peerDependencyPatch === inputs.dependencyPatchHash);
 });
 
 test('actual peer builder consumes qualified distribution on warm path, rebuilds corruption and changed inputs', async () => {

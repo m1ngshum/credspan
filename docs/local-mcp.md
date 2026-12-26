@@ -1,6 +1,6 @@
 # Optional local MCP tools
 
-This stdio server has exactly three tools for the synthetic local sandbox. It does not expose active issuance/revocation operations, custody keys, a remote endpoint or production MCP authorization. Nothing here installs global MCP client configuration. Use a trusted local machine and the pinned Node 26.13.1/pnpm 12.18.0.
+This stdio server has exactly three tools for the synthetic local sandbox. It does not expose active issuance/revocation operations, custody keys, a remote endpoint or production MCP authorization. Nothing here installs global MCP client configuration. Use a trusted local machine with the Node version pinned in [`.node-version`](../.node-version) and pnpm 12.18.0.
 
 ```sh
 pnpm install --frozen-lockfile
@@ -31,17 +31,20 @@ The runner uses the qualified [operations primitives](operations.md) with a fres
 
 All four images must already be cached. The explicit operator/CI preparation command `node ops/cache-sandbox-images.mjs` pulls only the digest-pinned PostgreSQL/Caddy references from `ops/images.json`, through the local Docker boundary. MCP does not build, install or pull implicitly. `credspan-api:local` is resolved to its immutable image ID and must match the clean API source SHA and canonical repository URL in `packages/mcp/runtime.json`, and the native host architecture. The peer must carry both reviewed patch labels and the exact OS package label derived from the local build pins in `ops/images.json`. Rebuild a stale peer with `node vendor/waltid/build-peer.mjs`. Image labels are a trusted-local-operator precondition, not cryptographic release authority. Do not substitute an old private-history image or interpret a source label as proof of qualification.
 
-Build the pinned clean API checkout separately, then build the [modified peer](../vendor/waltid/README.md). The following target must not already exist; the detached worktree leaves the current branch unchanged:
+Use `node packages/mcp/src/runtime-pins.ts` from the repository root to read the reviewed commit. The reader verifies the canonical repository, commit and both peer patch digests before printing the revision or inspecting images. It accepts exactly one revision field, either `apiSource` or `revision`. The distributed `runtime.json` retains `apiSource` for preview.4 readers. MCP results also keep `apiSource`.
+
+Build the pinned clean API checkout separately, then build the [modified peer](../vendor/waltid/README.md). Use a new target directory for the detached worktree.
 
 ```sh
-runtime_revision="$(node --input-type=module -e 'import{readFileSync}from"node:fs";console.log(JSON.parse(readFileSync("packages/mcp/runtime.json","utf8")).apiSource)')"
-git worktree add --detach /private/tmp/credspan-reviewed-runtime "$runtime_revision"
-(cd /private/tmp/credspan-reviewed-runtime && node ops/build.mjs)
-node vendor/waltid/build-peer.mjs
-node ops/cache-sandbox-images.mjs
+runtime_revision="$(node packages/mcp/src/runtime-pins.ts)" &&
+  test -n "$runtime_revision" &&
+  git worktree add --detach /private/tmp/credspan-reviewed-runtime "$runtime_revision" &&
+  (cd /private/tmp/credspan-reviewed-runtime && node ops/build.mjs) &&
+  node vendor/waltid/build-peer.mjs &&
+  node ops/cache-sandbox-images.mjs
 ```
 
-`packages/mcp/runtime.json` and CI’s source checkout must change together after a newly qualified runtime revision. A build of another source revision is intentionally rejected. Local tests use macOS arm64 with Linux arm64 containers; hosted MCP CI uses Linux ARM64. Every new head requires its own CI. Native AMD64 MCP behavior remains unqualified until corresponding checks run. Windows and remote Docker daemons are unsupported.
+Update `packages/mcp/runtime.json`, the validated reader, the independent integration expectation and CI’s source checkout together after qualifying a new revision. A build of another source revision is intentionally rejected. Local tests use macOS arm64 with Linux arm64 containers; hosted MCP CI uses Linux ARM64. Every new head requires its own CI. Native AMD64 MCP behavior remains unqualified until corresponding checks run. Windows and remote Docker daemons are unsupported.
 
 ## Cancellation and cleanup
 

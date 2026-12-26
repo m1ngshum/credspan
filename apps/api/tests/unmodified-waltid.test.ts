@@ -10,6 +10,7 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { DidKey, Kms } from '@credo-ts/core';
 import { createApplication } from '../src/app.js';
 import { readConfig } from '../src/config.js';
 import { PREAUTHORIZED } from '../src/runtime.js';
@@ -18,7 +19,7 @@ const exec = promisify(execFile);
 const PG = 'postgres:18.6@sha256:e3d24f6906d0760bf4da0dae872415391ededefad23fd471c47dc53b0ddf3c42';
 const WALLET_131 = 'waltid/wallet-api2:1.3.1@sha256:3ec756cbdfb007681a31400760081ff865178aff2357e64e59d4747b092a8c9d';
 const VERIFIER_131 = 'waltid/verifier-api2:1.3.1@sha256:6ebd6a0beebf019ea2e386090c409890054fe6ae4c2508e575c455a58bf52eae';
-const OTHER_DID = 'did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK';
+const OTHER_DID = new DidKey(Kms.PublicJwk.fromFingerprint('z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK')).did;
 
 async function docker(...args: string[]) {
   return (await exec('docker', args, { maxBuffer: 4_000_000 })).stdout.trim();
@@ -388,6 +389,7 @@ test('unmodified walt.id 1.3.1 wallet and verifier2 qualification against Credsp
       assert.equal(replayBody.verifier_response.id, 'VerificationSessionAlreadyUsedException');
       assert.equal(replayBody.verifier_response.code, '409');
 
+      assert.notEqual(OTHER_DID, application!.runtime.identity.did);
       const untrustedSession = await createVerifier2Session(OTHER_DID);
       const untrustedPresented = await postJson(`${walletOrigin}/wallet/${walletId}/credentials/present`, {
         requestUrl: untrustedSession.fullAuthorizationRequestUrl,
