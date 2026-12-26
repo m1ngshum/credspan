@@ -21,7 +21,7 @@ test('peer key qualifies exact source, patch, build scripts, JDK, Gradle, base a
 test('actual peer builder consumes qualified distribution on warm path, rebuilds corruption and changed inputs', async () => {
   const cacheDirectory = await mkdtemp(join(tmpdir(), 'credspan-peer-cache-test-')), directories = [], stages = [];
   const orderedClasspath = 'CLASSPATH=$APP_HOME/lib/waltid-wallet-api2-1.2.1.jar:$APP_HOME/lib/waltid-openid4vci-jvm-1.2.1.jar\n';
-  const glibcPins = ['libc6', 'libc-bin', 'libc-gconv-modules-extra', 'locales'].map(name => `${name}=2.43-2ubuntu2.8`);
+  const glibcPins = ['libc6', 'libc-bin', 'libc-gconv-modules-extra', 'locales'].map(name => `${name}=2.43-2ubuntu2.9`);
   const hostedDockerfile = await readFile(new URL('../../ops/hosted/Wallet.Dockerfile', import.meta.url), 'utf8');
   const readGlibcPins = dockerfile => dockerfile.match(/\b(?:libc6|libc-bin|libc-gconv-modules-extra|locales)=[^\s]+/g);
   assert.deepEqual(readGlibcPins(hostedDockerfile), glibcPins, 'hosted wallet glibc pins');
