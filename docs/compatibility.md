@@ -25,6 +25,34 @@ Unmodified `walt-id/waltid-identity` [`v1.3.1`](https://github.com/walt-id/walti
 
 The lane uses final OID4VCI 1.0 preauthorized code, `dc+sd-jwt`, real ES256 holder binding, and final OID4VP 1.0 DCQL encrypted `direct_post.jwt`. It does not use Credo as its own holder. The runtime's shared verification-service boundary makes a durable unique native Askar insert for an already-resolved stored session before delegating cryptography. This protects every Credo dispatch path at that boundary, not just a process-local mutex. The [issuer API](issuance.md) now applies separate atomic claims to validated token redemption and one-credential issuance; unsupported requests are rejected before those claims. See the runbook for the deliberate one-attempt/failed-response policy.
 
+## Unmodified walt.id 1.3.1–1.3.3 VC policy regression
+
+Run the [opt-in serial test](../apps/api/tests/waltid-policy-matrix.test.ts) from the repository root after installing the frozen workspace dependencies:
+
+```sh
+pnpm --filter @credspan/sdk build && pnpm --filter @credspan/api test:waltid-policy-matrix
+```
+
+Each matched wallet and verifier pair receives one newly issued synthetic Credspan membership credential into a fresh wallet. The wallet presents `dc+sd-jwt` in encrypted, cross-device, single-attempt sessions. Every session sets the same six VP policies from the 1.3.1 qualification above. The omitted case sends no `vc_policies` key. The explicit control uses `signature`, `expiration`, `not-before`, `allowed-issuer` (the synthetic issuer DID), and IETF `credential-status` with required value `0`.
+
+| Matched pair | Omitted policies observed | Fresh session after revocation, omitted | Fresh session after revocation, explicit |
+| --- | --- | --- | --- |
+| 1.3.1 | `signature` | Accepted with signature passing. No status check ran. | Rejected by `credential-status`, which reported `got 1`. |
+| 1.3.2 | `signature`, `credential-status` | Rejected by the automatic `credential-status` policy. | Rejected by `credential-status`. |
+| 1.3.3 | `signature`, `credential-status` | Rejected by the automatic `credential-status` policy. | Rejected by `credential-status`. |
+
+Both policy configurations accepted the active credential on all three pairs and disclosed `memberId` without `name`. All six VP checks passed before and after revocation. Where verification failed, only the status policy failed. The 1.3.2 and 1.3.3 verifier responses reported a generic status-policy failure and did not expose a numeric status value. Rereading the original successful sessions after revocation preserved their success and attempt identity, and replay returned a conflict.
+
+The test uses these Docker Hub image indexes and the same pinned PostgreSQL 18.6 image as the full 1.3.1 suite. The upstream release tags and Docker Hub tag-to-index mappings were checked on 2026-12-27.
+
+| Upstream release and source revision | `waltid/wallet-api2` digest | `waltid/verifier-api2` digest |
+| --- | --- | --- |
+| [1.3.1](https://github.com/walt-id/waltid-identity/releases/tag/v1.3.1) `2fd9879b4f849400b15e86c15321d90269682621` | `sha256:3ec756cbdfb007681a31400760081ff865178aff2357e64e59d4747b092a8c9d` | `sha256:6ebd6a0beebf019ea2e386090c409890054fe6ae4c2508e575c455a58bf52eae` |
+| [1.3.2](https://github.com/walt-id/waltid-identity/releases/tag/v1.3.2) `6ab0218f35aefe0d24d080070393d5c733dc8e5a` | `sha256:cd6e718ebd99662c2ccb1653de3142a13a5cfd431276376d5be2897f371c3728` | `sha256:7992e644acc2dcb59de88d499ef38f985499345cbdc8f83fce5e3b1f812704f4` |
+| [1.3.3](https://github.com/walt-id/waltid-identity/releases/tag/v1.3.3) `df78c75f76f834bb2db54ecbe379a862dc3cfeb6` | `sha256:9217ef72a68a03d47220da8aca64f7306fad24b5df8c99b1fe3592f23305f879` | `sha256:8b4fc5a6d53919abd0222b162127fa3698528ad7637d858f15686762b37b3615` |
+
+The fixture was exercised on macOS arm64 with Docker Desktop running Linux arm64 images. It requires Docker, OpenSSL with `req -addext` support, and Docker Desktop routing from the bridge to host loopback through `host.docker.internal`. Each test creates its own TLS certificate and gives its JVMs a trust store containing only the public certificate. Native Linux would need equivalent safe routing to the loopback listener. Native Linux, amd64, mixed-version pairs, hosted CI, wallet restart, malformed metadata, and other profiles are outside this matrix. The full 1.3.1 qualification and modified 1.2.1 regression still run through `pnpm test:integration` and retain their existing delivery gates.
+
 ## Dependency risks
 
 No Drizzle adapter is installed: Credo's adapter requires `drizzle-orm ^0.44.6`, which excludes the fix for [GHSA-gpj5-g38j-94v9](https://github.com/advisories/GHSA-gpj5-g38j-94v9) in 0.45.2. Native Askar provides PostgreSQL storage directly.
