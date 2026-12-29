@@ -62,6 +62,9 @@ test('real local edge, least privilege, stale worker, authenticated restore and 
       assert.equal(docker(['exec', apiId, 'node', '-e', "require('http').request('http://127.0.0.1:3000/api/issuance-sessions',{method:'POST',headers:{host:'untrusted.invalid'}},r=>{r.resume();console.log(r.statusCode)}).end()"]), '421');
       assert.equal((await fetch(client.base + '/api/issuance-sessions', { method: 'POST', headers: { origin: 'http://untrusted.invalid', authorization: 'Bearer ' + client.key, 'content-type': 'application/json' }, body: '{}' })).status, 403);
       assert.equal((await fetch(client.base + '/console/', { headers: { origin: client.base } })).status, 200);
+      const manifest = await fetch(client.base + '/console/site.webmanifest', { headers: { origin: client.base } });
+      assert.equal(manifest.status, 200);
+      assert.equal((await manifest.json()).name, 'Credspan');
       await assert.rejects(init(join(directory, 'collision'), { name: source.name, port: source.port, image }), /another deployment/);
       await withLock(source, 'test', async () => { await assert.rejects(withLock(source, 'test', async () => {}), /EEXIST/); });
     });

@@ -74,7 +74,7 @@ jobs:
       - run: npx --yes pnpm@12.18.0 test:integration
       - run: npx --yes pnpm@12.18.0 --filter @credspan/api exec playwright install --with-deps chromium
       - run: npx --yes pnpm@12.18.0 test:browser
-      - run: node ops/build.mjs
+      - run: npx --yes pnpm@12.18.0 test:tutorial
       - run: npx --yes pnpm@12.18.0 test:operations
       - if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.peer-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

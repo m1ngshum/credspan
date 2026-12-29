@@ -35,6 +35,8 @@ git clone https://github.com/m1ngshum/credspan.git &&
 
 If the block stops at the clean-checkout check, inspect `git status --short` from the checkout root. The wallet build tests and packages the **modified walt.id Wallet API v2 1.2.1** as `credspan-wallet-peer:1.2.1-preauth`. The API build prints JSON with `image`, `source` and `"interim":false`. Both images stay on your machine. If a command fails, resolve it before moving on.
 
+**If the Askar download times out.** The `@openwallet-foundation/askar-nodejs` install step fetches a native binary from GitHub Releases, even after pnpm has downloaded the workspace packages. If you see `UND_ERR_CONNECT_TIMEOUT` there, check connectivity to GitHub Releases. In the checkout you just cloned, retry the block above from `checkout_status=` through `node ops/build.mjs`. Skip the clone and `cd` lines. Stop if the download still fails. Keep the frozen lockfile and install scripts enabled.
+
 ## 3. Initialize and provision once
 
 Use these commands for a fresh default `credspan-local` project. If you already initialized this checkout, use its existing state and go to [Start the API](#4-start-the-api) once provisioning has succeeded.

@@ -15,7 +15,7 @@ The issuer signs the claims, the holder stores the credential and presents selec
 
 Paste this entire block in a POSIX-compatible shell. The existing operations helper starts the wallet in the same Compose project and discovers its assigned loopback port. The bounded retry only polls the wallet's read-only liveness endpoint. The block stops on failure and keeps the connection variables scoped to the example.
 
-During wallet startup, the liveness check may print `curl: (52) Empty reply from server` or a `curl: (22)` error with HTTP 503 before a retry succeeds. Wait for the doctor output and final JSON result, and see [troubleshooting](#troubleshooting) if the block exits with an error.
+The liveness check retries silently during startup. It requires curl to succeed with a final HTTP 2xx response. A redirect stops the block before doctor or issuance. See [troubleshooting](#troubleshooting) if the block exits with an error.
 
 ```sh
 (
@@ -33,9 +33,13 @@ await withLock(project, 'start', async () => {
 });
 JS
 )
-curl --noproxy '*' --fail --silent --show-error --output /dev/null \
+wallet_status=$(curl --disable --noproxy '*' --fail --silent --output /dev/null --write-out '%{http_code}' \
   --retry 30 --retry-all-errors --retry-delay 1 --retry-max-time 30 --max-time 2 \
-  "http://${wallet_endpoint}/livez"
+  "http://${wallet_endpoint}/livez") || exit 1
+case "$wallet_status" in
+  2[0-9][0-9]) ;;
+  *) exit 1 ;;
+esac
 
 export CREDSPAN_API_URL=http://127.0.0.1:8080
 export CREDSPAN_WALLET_URL="http://${wallet_endpoint}"
@@ -127,3 +131,9 @@ node ops/local.mjs down ./ops/local-state --apply
 ```
 
 Expect `Local services stopped; volumes retained.` The private local state and volumes stay in place, including revocations. On your next visit, [start the API again](getting-started.md#4-start-the-api) using the same project and rerun the example block to start the wallet.
+
+## Automated tutorial check
+
+Full CI runs `pnpm test:tutorial` after building the modified wallet peer. It checks out the same commit with `umask 077`, installs from the frozen lockfile, builds the API and runs the CLI sequence above with disposable private state. It checks the console manifest through the edge, all four doctor results, issuance, acceptance, denial after revocation and preserved proof history. Dependency and wallet caches can contribute, so this run does not measure cold setup time.
+
+Run this check only on an exclusive local Docker host with the qualified peer, a clean checkout with dependencies installed, free port 8080, no `credspan-local` resources and no `credspan-api:local` tag. The check verifies that `down` stops services and retains volumes, then removes its own test volumes and temporary files. It leaves the new API image for the operations tests. If cleanup fails, inspect ownership before retrying.
