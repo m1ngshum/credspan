@@ -11,6 +11,18 @@ const parserEntry = new URL('./dist/index.mjs', pathToFileURL(parserPackage));
 const parserRequire = createRequire(parserPackage);
 const yaml = parserRequire('js-yaml');
 const { $RefParser } = await import(parserEntry.href);
+test('generator post-processing uses the qualified spawn child and preserves arguments and failures', async () => {
+  const shared = generatorRequire.resolve('@hey-api/shared/package.json');
+  assert.equal(createRequire(shared)('cross-spawn/package.json').version, '7.1.2');
+  const { postprocessOutput } = await import(new URL('./dist/index.mjs', pathToFileURL(shared)));
+  const run = code => postprocessOutput({
+    path: '.',
+    postProcess: [{ name: 'fixture', command: process.execPath, args: ['-e', code, 'two words', '{{path}}'] }],
+  }, {}, '');
+  run("require('node:assert/strict').deepEqual(process.argv.slice(1), ['two words', '.'])");
+  assert.throws(() => run('process.exit(3)'), /exited with code 3/);
+});
+
 test('qualified parser child patch preserves JSON, YAML merges, ordered maps and references', async () => {
   assert.equal(parserRequire('js-yaml/package.json').version, '4.3.2');
   const directory = await mkdtemp(join(tmpdir(), 'credspan-parser-'));

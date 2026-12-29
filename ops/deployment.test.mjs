@@ -32,6 +32,13 @@ async function api(project) {
 }
 const volumes = project => [project.controlVolume, project.runtimeVolume, project.maintenanceVolume];
 
+test('API runtime matches the pinned Node version and ABI as its default nonroot user', async () => {
+  const version = (await readFile(new URL('../.node-version', import.meta.url), 'utf8')).trim();
+  const runtime = docker(['run', '--rm', '--pull=never', '--network', 'none', '--read-only', '--cap-drop', 'ALL',
+    'credspan-api:local', 'node', '-e', 'console.log(process.versions.node, process.versions.modules, process.getuid(), process.getgid())']);
+  assert.equal(runtime, `${version} ${process.versions.modules} 65532 65532`);
+});
+
 test('real local edge, least privilege, stale worker, authenticated restore and independent wallet recovery', { timeout: 420000 }, async t => {
   const directory = await mkdtemp(join(tmpdir(), 'credspan-operations-')); await chmod(directory, 0o700);
   const suffix = randomBytes(4).toString('hex'), image = docker(['image', 'inspect', 'credspan-api:local', '--format', '{{.Id}}']);

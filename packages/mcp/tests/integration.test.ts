@@ -13,6 +13,7 @@ import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { Sandbox } from '../src/sandbox.js';
 import { cachedImages } from '../src/profile.js';
 import { localDocker, docker, minimalEnvironment } from '../src/process.js';
+const EXPECTED_RUNTIME_REVISION = '84f16d82ef3851d78a5f7dcd789280601e088789';
 const main = fileURLToPath(new URL('../src/main.js', import.meta.url));
 async function wait(check: () => Promise<boolean>, milliseconds = 30000) { const until = Date.now() + milliseconds; while (Date.now() < until) { try { if (await check()) return; } catch {} await delay(100); } throw Error('Synthetic event timed out'); }
 const object = (value: unknown) => value as Record<string, unknown>;
@@ -56,7 +57,8 @@ test('actual MCP clients run independent-wallet scenarios, isolation and bounded
         let captured: Awaited<ReturnType<typeof owned>>; await wait(async () => { captured = await owned(home); return true; });
         const response = await pending; await checkGone(captured!);
         assert.notEqual(response.isError, true); const result = object(response.structuredContent); assert.equal(result.passed, true); assert.equal(result.cleanupComplete, true);
-        assert.equal(result.apiSource, '84f16d82ef3851d78a5f7dcd789280601e088789'); assert.ok(!JSON.stringify(response).includes('synthetic-active-secret-sentinel'));
+        assert.equal(result.apiSource, EXPECTED_RUNTIME_REVISION);
+        assert.ok(!JSON.stringify(response).includes('synthetic-active-secret-sentinel'));
         await assert.rejects(access(join(budget(home), 'lease.json'))); assert.equal(await readFile(join(directory, 'active-control', 'sentinel'), 'utf8'), 'unchanged');
       } finally { await client.close(); }
       assert.equal(stderr, ''); await untouched();

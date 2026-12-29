@@ -30,7 +30,7 @@ export class Sandbox {
     let dockerReady = false, imagesReady = false;
     try { const signal = AbortSignal.any([AbortSignal.timeout(5000), this.stop.signal, ...(caller ? [caller] : [])]); const boundary = await localDocker(signal); dockerReady = true; await cachedImages(boundary, signal); imagesReady = true; } catch (error) { if (error instanceof OperationError && error.code === 'cleanup_required') this.blocked = true; }
     let leasePresent = false; try { await lstat(join(this.budgetDirectory, 'lease.json')); leasePresent = true; } catch {}
-    return { scope: 'local-synthetic' as const, nodeReady: process.version === 'v26.13.1', platformReady: ['darwin', 'linux'].includes(process.platform) && ['arm64', 'x64'].includes(process.arch) && !!process.getuid?.(), dockerReady, imagesReady, sandboxEnabled: this.enabled, busy: this.active || leasePresent, cleanupRequired: this.blocked, ...(this.lastCleanupFailure ? { cleanupFailure: this.lastCleanupFailure } : {}) };
+    return { scope: 'local-synthetic' as const, nodeReady: process.version === 'v26.15.1', platformReady: ['darwin', 'linux'].includes(process.platform) && ['arm64', 'x64'].includes(process.arch) && !!process.getuid?.(), dockerReady, imagesReady, sandboxEnabled: this.enabled, busy: this.active || leasePresent, cleanupRequired: this.blocked, ...(this.lastCleanupFailure ? { cleanupFailure: this.lastCleanupFailure } : {}) };
   }
   run(scenario: Scenario, signal: AbortSignal, onStage?: (stage: Stage) => void): Promise<RunResult> {
     if (!this.enabled) return Promise.reject(new OperationError('disabled'));
@@ -49,7 +49,7 @@ export class Sandbox {
     const setStage = (value: Stage) => { stage = value; onStage?.(value); };
     const leasePath = join(this.budgetDirectory, 'lease.json');
     try {
-      if (process.version !== 'v26.13.1' || !['darwin', 'linux'].includes(process.platform) || !process.getuid?.()) throw new OperationError('unavailable');
+      if (process.version !== 'v26.15.1' || !['darwin', 'linux'].includes(process.platform) || !process.getuid?.()) throw new OperationError('unavailable');
       boundary = await localDocker(signal); images = await cachedImages(boundary, signal); signal.throwIfAborted();
       await mkdir(this.budgetDirectory, { mode: 0o700 }).catch(error => { if (error.code !== 'EEXIST') throw error; });
       const folder = await lstat(this.budgetDirectory);

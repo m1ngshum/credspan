@@ -28,7 +28,7 @@ The [public homepage](https://credspan.m1ngshum.com/) introduces the project; [h
 
 ## Development
 
-To check changes to Credspan itself, use Node.js **26.13.1** and pnpm **12.18.0**.
+To check changes to Credspan itself, use Node.js **26.15.1** and pnpm **12.18.0**.
 
 ```sh
 pnpm install --frozen-lockfile

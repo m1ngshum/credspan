@@ -4,7 +4,7 @@ Set up Credspan on your machine, then use the SDK to issue a synthetic membershi
 
 ## 1. Check your tools
 
-- Git, `tar`, **Node.js 26.13.1**, **pnpm 12.18.0** and **curl 7.71.0 or later**.
+- Git, `tar`, **Node.js 26.15.1**, **pnpm 12.18.0** and **curl 7.71.0 or later**.
 - A running local Docker Engine with the `docker compose` plugin and support for `up --wait`. Use a local Unix socket and a non-root shell that can access it. Docker Desktop on macOS can provide this endpoint. Have loopback port **8080** free for the API and console. Docker assigns a separate free loopback port to the wallet.
 - Network access for dependencies, upstream wallet source and container images. Allow several GB of temporary disk space and enough Docker memory for the wallet build. Its Gradle daemon can use 4 GiB, with additional memory needed for tests and native processes. [Wallet build details](../vendor/waltid/README.md)
 
@@ -17,7 +17,7 @@ docker version
 docker compose version
 ```
 
-Expect `v26.13.1` and `12.18.0` for Node and pnpm, and a Docker **Server** section as well as the client information.
+Expect `v26.15.1` and `12.18.0` for Node and pnpm, and a Docker **Server** section as well as the client information.
 
 ## 2. Clone and build
 
