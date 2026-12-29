@@ -13,6 +13,13 @@ import pkg from '../package.json' with { type: 'json' };
 const name = 'credspan-local';
 const api = 'http://127.0.0.1:8080';
 
+export async function waitForWallet(url, run) {
+  const status = await run('curl', ['--disable', '--noproxy', '*', '--fail', '--silent', '--output', '/dev/null',
+    '--write-out', '%{http_code}', '--retry', '30', '--retry-all-errors', '--retry-delay', '1',
+    '--retry-max-time', '30', '--max-time', '2', url + '/livez'], 35000);
+  assert.match(status, /^2[0-9]{2}$/);
+}
+
 export function checkDoctor(output, version) {
   const lines = output.split(/\r?\n/);
   for (const line of [`Node: v${pkg.engines.node}`, `Docker: ${version}`,
@@ -110,9 +117,7 @@ async function tutorial() {
     assert.match(address, /^127\.0\.0\.1:[0-9]+$/);
     Object.assign(env, { CREDSPAN_API_URL: api, CREDSPAN_WALLET_URL: 'http://' + address,
       CREDSPAN_HOSTED_SANDBOX: '0', MANAGEMENT_API_KEY_FILE: join(state, 'secrets/management_key') });
-    await run('curl', ['--disable', '--noproxy', '*', '--fail', '--silent', '--output', '/dev/null',
-      '--retry', '30', '--retry-all-errors', '--retry-delay', '1', '--retry-max-time', '30', '--max-time', '2',
-      env.CREDSPAN_WALLET_URL + '/livez'], 35000);
+    await waitForWallet(env.CREDSPAN_WALLET_URL, run);
     stage = 'console';
     const asset = await fetch(api + '/console/site.webmanifest', { redirect: 'error', signal: AbortSignal.timeout(5000) });
     assert.ok(asset.status === 200 && (await asset.json()).name === 'Credspan');

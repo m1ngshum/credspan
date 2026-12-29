@@ -1,6 +1,29 @@
 import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
 import { test } from 'node:test';
-import { checkDoctor, checkExample, checkNames } from './tutorial.mjs';
+import { command } from '../packages/mcp/dist/src/process.js';
+import { checkDoctor, checkExample, checkNames, waitForWallet } from './tutorial.mjs';
+
+test('wallet readiness rejects redirects and retries only the liveness request', async () => {
+  const requests = [], responses = [302, 503, 200, 204];
+  const server = createServer((request, response) => {
+    requests.push(request.url);
+    const status = responses.shift() ?? 200;
+    response.writeHead(status, status === 302 ? { Location: '/unexpected' } : {});
+    response.end('discarded');
+  });
+  await new Promise((ok, fail) => server.once('error', fail).listen(0, '127.0.0.1', ok));
+  try {
+    const ready = () => waitForWallet('http://127.0.0.1:' + server.address().port,
+      (binary, args, timeout) => command(binary, args, { timeout }));
+    await assert.rejects(ready(), /302/);
+    assert.deepEqual(requests, ['/livez']);
+    await ready();
+    assert.deepEqual(requests, ['/livez', '/livez', '/livez']);
+    await ready();
+    assert.deepEqual(responses, []);
+  } finally { await new Promise(ok => server.close(ok)); }
+});
 
 test('tutorial requires every doctor result for this toolchain and server', () => {
   const lines = ['Node: v26.13.1', 'Docker: 1.2.3', 'Modified wallet peer: reviewed patch and OS package labels present',
