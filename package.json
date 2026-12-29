@@ -9,7 +9,7 @@
     "pnpm": "12.18.0"
   },
   "scripts": {
-    "check": "node --test scripts/check-foundation.test.mjs vendor/waltid/build-command.test.mjs vendor/waltid/build-peer.test.mjs scripts/ci-plan.test.mjs scripts/check-decoder-patches.test.mjs examples/connection.test.mjs ops/source-preview.test.mjs && node scripts/check-foundation.mjs && pnpm check:generated && node --test scripts/check-generated.test.mjs && pnpm -r check && node --test examples/membership.test.mjs",
+    "check": "node --test scripts/check-foundation.test.mjs vendor/waltid/build-command.test.mjs vendor/waltid/build-peer.test.mjs scripts/ci-plan.test.mjs scripts/check-decoder-patches.test.mjs examples/connection.test.mjs ops/source-preview.test.mjs && node scripts/check-foundation.mjs && pnpm check:generated && node --test scripts/check-generated.test.mjs && pnpm -r check && node --test examples/membership.test.mjs scripts/tutorial.test.mjs",
     "test:integration": "pnpm --filter @credspan/sdk build && pnpm --filter @credspan/api test:integration",
     "test:storage": "pnpm --filter @credspan/sdk build && pnpm --filter @credspan/api test:storage",
     "generate": "pnpm --filter @credspan/api export:openapi && node scripts/check-openapi-input.mjs && pnpm --filter @credspan/sdk generate && pnpm --filter @credspan/sdk build && pnpm --filter @credspan/api build",
@@ -17,6 +17,7 @@
     "test:browser": "pnpm --filter @credspan/sdk build && pnpm --filter @credspan/console build && pnpm --filter @credspan/api test:browser",
     "doctor": "node scripts/doctor.mjs",
     "example": "pnpm --filter @credspan/sdk build && node examples/membership.mjs",
+    "test:tutorial": "pnpm --filter @credspan/mcp build && node scripts/tutorial.mjs",
     "test:operations": "node --test ops/backup.test.mjs ops/local.test.mjs ops/artifacts.test.mjs && node --test ops/postgres.test.mjs && node --test ops/deployment.test.mjs",
     "test:mcp": "pnpm --filter @credspan/mcp test:integration"
   },

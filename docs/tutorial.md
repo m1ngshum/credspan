@@ -127,3 +127,9 @@ node ops/local.mjs down ./ops/local-state --apply
 ```
 
 Expect `Local services stopped; volumes retained.` The private local state and volumes stay in place, including revocations. On your next visit, [start the API again](getting-started.md#4-start-the-api) using the same project and rerun the example block to start the wallet.
+
+## Automated tutorial check
+
+Full CI runs `pnpm test:tutorial` after building the modified wallet peer. It checks out the same commit with `umask 077`, installs from the frozen lockfile, builds the API and runs the CLI sequence above with disposable private state. It checks the console manifest through the edge, all four doctor results, issuance, acceptance, denial after revocation and preserved proof history. Dependency and wallet caches can contribute, so this run does not measure cold setup time.
+
+Run this check only on an exclusive local Docker host with the qualified peer, a clean checkout with dependencies installed, free port 8080, no `credspan-local` resources and no `credspan-api:local` tag. The check verifies that `down` stops services and retains volumes, then removes its own test volumes and temporary files. It leaves the new API image for the operations tests. If cleanup fails, inspect ownership before retrying.
